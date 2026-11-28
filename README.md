@@ -315,8 +315,9 @@ preference is that the primary citation is the computational paper:
 
 ```bibtex
 @article{kim2025dbo,
-  author  = {Kim, GilHwan and Sergi, Fabrizio},
-  title   = {Dynamic {Bayesian} optimization for non-stationary systems},
+  author  = {Kim, GilHwan and Chishty, Haider Ali and Sergi, Fabrizio},
+  title   = {Using dynamic {Bayesian} optimization to induce desired effects in
+             the presence of motor learning: a simulation study},
   journal = {Computer Methods in Biomechanics and Biomedical Engineering},
   year    = {2025},
   doi     = {10.1080/10255842.2025.2595150}

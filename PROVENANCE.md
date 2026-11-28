@@ -90,8 +90,9 @@ Cite the method papers, not this repository alone. Prof. Sergi's stated
 preference is that the primary citation is the computational paper that
 describes the method in detail:
 
-- Kim, G. and Sergi, F. *Dynamic Bayesian optimization for non-stationary
-  systems.* Computer Methods in Biomechanics and Biomedical Engineering, 2025.
+- Kim, G., Chishty, H. A. and Sergi, F. *Using dynamic Bayesian optimization to
+  induce desired effects in the presence of motor learning: a simulation
+  study.* Computer Methods in Biomechanics and Biomedical Engineering, 2025.
   <https://doi.org/10.1080/10255842.2025.2595150>
 
 - Kim, G. and Sergi, F. *Validation of Dynamic Bayesian Optimization for a
