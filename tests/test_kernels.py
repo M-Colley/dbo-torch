@@ -37,7 +37,7 @@ def test_matches_closed_form(times):
     for i in range(times.shape[0]):
         for j in range(times.shape[0]):
             lag = abs(times[i, 0] - times[j, 0])
-            assert K[i, j].item() == pytest.approx(0.85**lag.item(), abs=1e-12)
+            assert K[i, j].item() == pytest.approx(0.85 ** lag.item(), abs=1e-12)
 
 
 def test_diagonal_is_unity(times):

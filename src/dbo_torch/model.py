@@ -375,9 +375,7 @@ def _fit_once(
             # Cholesky, and nudge alpha away from wherever it stuck.
             constraint = model.likelihood.noise_covar.raw_noise_constraint
             new_floor = float(constraint.lower_bound) * (noise_growth ** (attempt + 1))
-            model.likelihood.noise_covar.register_constraint(
-                "raw_noise", GreaterThan(new_floor)
-            )
+            model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(new_floor))
             model.likelihood.noise = max(new_floor * 2.0, 1e-8)
 
             if kernel is not None:

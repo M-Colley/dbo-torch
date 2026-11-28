@@ -286,9 +286,7 @@ class DynamicBO(DynamicOptimizerBase):
         model.eval()
         with torch.no_grad():
             latent = float(model.posterior(point).variance.reshape(-1)[0])
-            noisy = float(
-                model.posterior(point, observation_noise=True).variance.reshape(-1)[0]
-            )
+            noisy = float(model.posterior(point, observation_noise=True).variance.reshape(-1)[0])
 
         signal_sd = max(latent, 0.0) ** 0.5
         noise_sd = max(noisy - latent, 0.0) ** 0.5

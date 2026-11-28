@@ -58,9 +58,7 @@ class DynamicOptimizerBase:
         if config.seed_points is not None:
             for p in config.seed_points:
                 if len(p) != self.dim:
-                    raise ValueError(
-                        f"Each seed point needs {self.dim} values, got {len(p)}: {p}"
-                    )
+                    raise ValueError(f"Each seed point needs {self.dim} values, got {len(p)}: {p}")
 
         # A private generator: the optimiser never reseeds or consumes torch's
         # global one. See _isolated_rng.
@@ -262,9 +260,7 @@ class DynamicOptimizerBase:
         The candidate space is the control parameters only; the time
         coordinate is pinned, since we are choosing what to try, not when.
         """
-        full_bounds = torch.cat(
-            [self.bounds, torch.tensor([[t], [t]], **self._tkwargs)], dim=-1
-        )
+        full_bounds = torch.cat([self.bounds, torch.tensor([[t], [t]], **self._tkwargs)], dim=-1)
         candidate, value = optimize_acqf(
             acq_function=acq_function,
             bounds=full_bounds,

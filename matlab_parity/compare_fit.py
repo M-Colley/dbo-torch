@@ -116,11 +116,13 @@ def main(ref_path: Path = DEFAULT_REF) -> int:
         # 0. Starting point.
         start = build_model(X, Y, DBOModelConfig.matlab_compatible(), bounds=bounds)
         theta0 = np.atleast_1d(np.array(case["theta0"], dtype=float))
-        ours = np.concatenate([
-            start.covar_module.kernels[0].base_kernel.lengthscale.detach().reshape(-1).numpy(),
-            [start.covar_module.kernels[0].outputscale.item() ** 0.5],
-            [1.0 - start.covar_module.kernels[1].alpha.item()],
-        ])
+        ours = np.concatenate(
+            [
+                start.covar_module.kernels[0].base_kernel.lengthscale.detach().reshape(-1).numpy(),
+                [start.covar_module.kernels[0].outputscale.item() ** 0.5],
+                [1.0 - start.covar_module.kernels[1].alpha.item()],
+            ]
+        )
         start_gap = float(np.max(np.abs(ours - np.exp(theta0)) / np.exp(theta0)))
         floor = start.likelihood.noise_covar.raw_noise_constraint.lower_bound.item() ** 0.5
         floor_gap = relative_gap(floor, float(case["sigma_lower_bound0"]))

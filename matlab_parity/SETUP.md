@@ -78,7 +78,7 @@ In this package the equivalent is a flag, so both can run in one session:
 
 ```python
 DBOConfig(model=DBOModelConfig(stationary=False))  # DBO
-DBOConfig(model=DBOModelConfig(stationary=True))   # BO baseline
+DBOConfig(model=DBOModelConfig(stationary=True))  # BO baseline
 # or: as_stationary(cfg)
 ```
 

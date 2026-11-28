@@ -47,9 +47,9 @@ def build_pinned_gp(X, Y, lengthscale, sigma_f, alpha, sigma):
     spatial = ScaleKernel(RBFKernel(ard_num_dims=d, active_dims=list(range(d))))
     temporal = TemporalDecayKernel(active_dims=[d])
 
-    spatial.base_kernel.lengthscale = torch.as_tensor(
-        lengthscale, dtype=torch.float64
-    ).reshape(1, -1)
+    spatial.base_kernel.lengthscale = torch.as_tensor(lengthscale, dtype=torch.float64).reshape(
+        1, -1
+    )
     spatial.outputscale = torch.tensor(sigma_f**2, dtype=torch.float64)
     temporal.alpha = torch.tensor(alpha, dtype=torch.float64)
 
@@ -110,7 +110,8 @@ def main(ref_path: Path = DEFAULT_REF) -> int:
         XsPast = torch.tensor(np.atleast_2d(np.array(case["XsPast"], dtype=float)))
 
         model = build_pinned_gp(
-            X, Y,
+            X,
+            Y,
             np.array(case["lengthscale"], dtype=float).reshape(-1),
             float(case["sigmaF"]),
             float(case["alpha"]),
@@ -121,8 +122,10 @@ def main(ref_path: Path = DEFAULT_REF) -> int:
         _, sd_resp = posterior(model, Xs, observation_noise=True)
         mu_past, _ = posterior(model, XsPast, observation_noise=False)
 
-        ref = {k: np.array(case[k], dtype=float).reshape(-1) for k in
-               ("mu", "sd_latent", "sd_response", "mu_past")}
+        ref = {
+            k: np.array(case[k], dtype=float).reshape(-1)
+            for k in ("mu", "sd_latent", "sd_response", "mu_past")
+        }
 
         d_mu = float(np.max(np.abs(mu - ref["mu"])))
         d_lat = float(np.max(np.abs(sd_latent - ref["sd_latent"])))

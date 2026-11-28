@@ -609,8 +609,13 @@ def test_load_reads_files_from_the_first_save_format(tmp_path):
         },
         "observations": [
             {
-                "iteration": 1, "x": [5.0], "y": 1.0, "time": 1.0,
-                "is_validation": False, "predicted_y": None, "predicted_sd": None,
+                "iteration": 1,
+                "x": [5.0],
+                "y": 1.0,
+                "time": 1.0,
+                "is_validation": False,
+                "predicted_y": None,
+                "predicted_sd": None,
             },
         ],
     }

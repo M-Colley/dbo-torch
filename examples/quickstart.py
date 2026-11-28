@@ -1,6 +1,6 @@
 """Smallest useful DBO run: a drifting optimum, DBO against stationary BO.
 
-    python examples/quickstart.py
+python examples/quickstart.py
 """
 
 from __future__ import annotations

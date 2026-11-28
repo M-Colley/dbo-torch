@@ -202,8 +202,7 @@ class DynamicMOBO(DynamicOptimizerBase):
             X, Y = self._train_data()
             previous = self._models or [None] * self.num_objectives
             self._models = [
-                self._refresh_model(X, Y[:, i : i + 1], prev)
-                for i, prev in enumerate(previous)
+                self._refresh_model(X, Y[:, i : i + 1], prev) for i, prev in enumerate(previous)
             ]
             self._model_list = ModelListGP(*self._models)
             self._model_stale = False
@@ -396,9 +395,7 @@ class DynamicMOBO(DynamicOptimizerBase):
 
         y = [float(v) for v in y]
         if len(y) != self.num_objectives:
-            raise ValueError(
-                f"Expected {self.num_objectives} objective values, got {len(y)}: {y}"
-            )
+            raise ValueError(f"Expected {self.num_objectives} objective values, got {len(y)}: {y}")
         if not all(math.isfinite(v) for v in y):
             raise ValueError(f"Costs must be finite, got {y}")
 
@@ -488,11 +485,7 @@ class DynamicMOBO(DynamicOptimizerBase):
 
     def __repr__(self) -> str:
         alphas = self.alphas
-        shown = (
-            "unfitted"
-            if alphas is None
-            else "[" + ", ".join(f"{a:.4f}" for a in alphas) + "]"
-        )
+        shown = "unfitted" if alphas is None else "[" + ", ".join(f"{a:.4f}" for a in alphas) + "]"
         return (
             f"DynamicMOBO(dim={self.dim}, m={self.num_objectives}, "
             f"n={self.num_observations}, alphas={shown})"

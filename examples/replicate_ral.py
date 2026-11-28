@@ -35,8 +35,8 @@ from dbo_torch import DBOConfig, DynamicBO, as_stationary  # noqa: E402
 
 N_ITERATIONS = 80
 VALIDATION_EVERY = 10
-TORQUE_BOUNDS = [(-5.0, 9.0)]          # Nm, flexion to extension
-SEED_TORQUES = [[5.0], [7.0], [3.0]]   # the study's first three iterations
+TORQUE_BOUNDS = [(-5.0, 9.0)]  # Nm, flexion to extension
+SEED_TORQUES = [[5.0], [7.0], [3.0]]  # the study's first three iterations
 
 
 def make_participant(seed: int, noise: float = 0.35):
@@ -61,9 +61,7 @@ def make_participant(seed: int, noise: float = 0.35):
     return objective
 
 
-def run_one(
-    seed: int, stationary: bool
-) -> tuple[dict[int, tuple[float, float]], float | None]:
+def run_one(seed: int, stationary: bool) -> tuple[dict[int, tuple[float, float]], float | None]:
     cfg = DBOConfig(
         seed_points=SEED_TORQUES,
         validation_every=VALIDATION_EVERY,
@@ -78,11 +76,7 @@ def run_one(
     opt = DynamicBO(bounds=TORQUE_BOUNDS, config=cfg)
     opt.run(make_participant(1000 + seed), N_ITERATIONS)
 
-    return {
-        o.iteration: (o.y, o.x[0])
-        for o in opt.observations
-        if o.is_validation
-    }, opt.alpha
+    return {o.iteration: (o.y, o.x[0]) for o in opt.observations if o.is_validation}, opt.alpha
 
 
 def main() -> int:
@@ -105,16 +99,17 @@ def main() -> int:
             for iteration, value in trace.items():
                 results[name].setdefault(iteration, []).append(value)
         print(
-            f"  seed {seed + 1}/{args.seeds} done "
-            f"({time.time() - started:.0f}s elapsed)",
+            f"  seed {seed + 1}/{args.seeds} done ({time.time() - started:.0f}s elapsed)",
             flush=True,
         )
 
     print(f"\nSimulated participants: {args.seeds}")
     print(f"Mean fitted alpha (DBO): {statistics.mean(alphas):.4f}\n")
 
-    print(f"{'iter':>5} | {'DBO cost':>10} {'BO cost':>10} | "
-          f"{'DBO torque':>11} {'BO torque':>10} | {'ideal':>6}")
+    print(
+        f"{'iter':>5} | {'DBO cost':>10} {'BO cost':>10} | "
+        f"{'DBO torque':>11} {'BO torque':>10} | {'ideal':>6}"
+    )
     print("-" * 68)
 
     for iteration in sorted(results["DBO"]):
@@ -130,17 +125,10 @@ def main() -> int:
         )
 
     late = [70, 80]
-    d_late = statistics.mean(
-        c for i in late for c, _ in results["DBO"].get(i, [])
-    )
-    b_late = statistics.mean(
-        c for i in late for c, _ in results["BO"].get(i, [])
-    )
+    d_late = statistics.mean(c for i in late for c, _ in results["DBO"].get(i, []))
+    b_late = statistics.mean(c for i in late for c, _ in results["BO"].get(i, []))
     print("-" * 68)
-    print(
-        f"\nLate-stage mean cost (iterations 70 and 80): "
-        f"DBO {d_late:.3f} vs BO {b_late:.3f}"
-    )
+    print(f"\nLate-stage mean cost (iterations 70 and 80): DBO {d_late:.3f} vs BO {b_late:.3f}")
     print(
         "DBO lower, as reported."
         if d_late < b_late
