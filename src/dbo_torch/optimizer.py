@@ -53,9 +53,12 @@ class Observation:
     #: at the time the measurement was taken.
     predicted_y: float | None = None
     predicted_sd: float | None = None
+    #: Value of each context variable during the trial. None for an optimiser
+    #: without context variables.
+    context: list[float] | None = None
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "iteration": self.iteration,
             "x": self.x,
             "y": self.y,
@@ -64,6 +67,9 @@ class Observation:
             "predicted_y": self.predicted_y,
             "predicted_sd": self.predicted_sd,
         }
+        if self.context is not None:
+            out["context"] = self.context
+        return out
 
 
 @dataclass
@@ -148,6 +154,15 @@ class DynamicBO(DynamicOptimizerBase):
     fitted from the data, so the model learns how fast the system is drifting
     rather than being told.
 
+    ``context_bounds`` declares context variables: quantities that are
+    measured before each trial and change the cost, and that the optimiser
+    does not choose. One ``(lo, hi)`` pair per variable gives its expected
+    range. The covariance then becomes ``k_u(u, u') * k_c(c, c') * alpha **
+    |t - t'|`` with one lengthscale per context variable, and every
+    :meth:`suggest` and :meth:`observe` call takes the current ``context``.
+    The suggestion is the best input for that context. Without
+    ``context_bounds`` nothing changes.
+
     A run can be saved with :meth:`save` and resumed with :meth:`load`.
     """
 
@@ -158,8 +173,9 @@ class DynamicBO(DynamicOptimizerBase):
         self,
         bounds: Sequence[tuple[float, float]],
         config: DBOConfig | None = None,
+        context_bounds: Sequence[tuple[float, float]] | None = None,
     ) -> None:
-        super().__init__(bounds, config or DBOConfig())
+        super().__init__(bounds, config or DBOConfig(), context_bounds)
         self._model = None
 
     # -- state ----------------------------------------------------------
@@ -185,37 +201,44 @@ class DynamicBO(DynamicOptimizerBase):
 
     # -- ask ------------------------------------------------------------
 
-    def suggest(self) -> list[float]:
+    def suggest(self, context: Sequence[float] | None = None) -> list[float]:
         """Return the next input to evaluate.
 
         Produces a seed point while seeding, a best-estimate input on a
         scheduled validation iteration, and an acquisition-driven candidate
         otherwise.
-        """
-        with self._isolated_rng():
-            return self._suggest()
 
-    def _suggest(self) -> list[float]:
+        ``context`` is the current value of each context variable. It is
+        required for an optimiser built with ``context_bounds`` and must be
+        omitted otherwise. The search covers the control parameters only, with
+        the context held at the given values.
+        """
+        context = self._check_context(context)
+        with self._isolated_rng():
+            return self._suggest(context)
+
+    def _suggest(self, context: list[float] | None = None) -> list[float]:
         if self.is_validation_iteration():
-            return self._suggest_validation()
+            return self._suggest_validation(context)
 
         x = self._next_seed_point()
         if x is not None:
-            self._set_pending(x, is_validation=False)
+            self._set_pending(x, is_validation=False, context=context)
             return x
 
         model = self._ensure_model()
         if model is None:
             x = self._random_point()
-            self._set_pending(x, is_validation=False)
+            self._set_pending(x, is_validation=False, context=context)
             return x
 
-        x = self._optimize_acquisition(model)
-        self._set_pending(x, is_validation=False, prediction=self._predict_at(model, x))
+        x = self._optimize_acquisition(model, context)
+        prediction = self._predict_at(model, x, context=context)
+        self._set_pending(x, is_validation=False, prediction=prediction, context=context)
         return x
 
-    def _optimize_acquisition(self, model) -> list[float]:
-        """Maximise Expected Improvement at a fixed point in time.
+    def _optimize_acquisition(self, model, context: list[float] | None = None) -> list[float]:
+        """Maximise Expected Improvement at a fixed point in time and context.
 
         If the chosen point turns out to be one the model is already confident
         about, the search is repeated against a temporarily inflated signal
@@ -224,8 +247,8 @@ class DynamicBO(DynamicOptimizerBase):
         t_acq = self._acquisition_time()
         # Computed once: the incumbent is a property of the fitted model and
         # stays fixed while the guard below re-searches, as in the reference.
-        incumbent = self._incumbent(model, t_acq)
-        x = self._argmax_ei(model, t_acq, incumbent)
+        incumbent = self._incumbent(model, t_acq, context)
+        x = self._argmax_ei(model, t_acq, incumbent, context)
 
         if self.config.exploration_ratio <= 0 or self.config.max_exploit_iterations <= 0:
             return x
@@ -242,12 +265,12 @@ class DynamicBO(DynamicOptimizerBase):
         original = scale_kernel.outputscale.detach().clone()
         try:
             for attempt in range(1, self.config.max_exploit_iterations + 1):
-                if not self._exploiting_too_much(model, x, t_acq):
+                if not self._exploiting_too_much(model, x, t_acq, context):
                     break
                 factor = max(self.num_observations, 1) * (10.0 ** (attempt - 1))
                 scale_kernel.outputscale = original * factor
                 _clear_gp_caches(model)
-                x = self._argmax_ei(model, t_acq, incumbent)
+                x = self._argmax_ei(model, t_acq, incumbent, context)
         finally:
             scale_kernel.outputscale = original
             _clear_gp_caches(model)
@@ -264,7 +287,9 @@ class DynamicBO(DynamicOptimizerBase):
                 return kernel
         return None
 
-    def _exploiting_too_much(self, model, x: Sequence[float], t: float) -> bool:
+    def _exploiting_too_much(
+        self, model, x: Sequence[float], t: float, context: list[float] | None = None
+    ) -> bool:
         """Is the model already confident about this point?
 
         Compares the latent-function standard deviation at the candidate
@@ -281,7 +306,7 @@ class DynamicBO(DynamicOptimizerBase):
         the noise in the same units as the signal, whatever transforms are in
         play.
         """
-        point = torch.tensor([list(x) + [t]], **self._tkwargs)
+        point = self._point(x, t, context)
 
         model.eval()
         with torch.no_grad():
@@ -293,35 +318,46 @@ class DynamicBO(DynamicOptimizerBase):
 
         return signal_sd < self.config.exploration_ratio * noise_sd
 
-    def _argmax_ei(self, model, t_acq: float, incumbent: float) -> list[float]:
+    def _argmax_ei(
+        self, model, t_acq: float, incumbent: float, context: list[float] | None = None
+    ) -> list[float]:
         # EI improves on the incumbent. The incumbent is the lowest cost the
         # model believes is currently *attainable*, not the lowest ever
         # measured: under drift an old low cost may be unreachable now, and
         # using it would flatten the acquisition function everywhere.
         acqf = LogExpectedImprovement(model=model, best_f=incumbent, maximize=False)
-        x, _ = self._maximize(acqf, t_acq)
+        x, _ = self._maximize(acqf, t_acq, context)
         return x
 
-    def _incumbent(self, model, t: float) -> float:
+    def _incumbent(self, model, t: float, context: list[float] | None = None) -> float:
         """Lowest posterior-mean cost attainable anywhere in the domain, now.
 
         Searched over the continuous domain rather than over evaluated points
         only: when the optimum has drifted between the sampled inputs, the best
         attainable cost is generally somewhere nobody has tried. The visited
         inputs, re-scored at ``t``, are kept as a floor on the search.
+
+        With context variables, "attainable" refers to the given context: a
+        low cost measured under another context is no more reachable than one
+        measured long ago.
         """
-        _, value = self._maximize(PosteriorMean(model, maximize=False), t)
-        visited, _ = posterior_mean_std(model, self._visited_at(t))
+        _, value = self._maximize(PosteriorMean(model, maximize=False), t, context)
+        visited, _ = posterior_mean_std(model, self._visited_at(t, context=context))
         return min(-value, float(visited.min()))
 
-    def _predict_at(self, model, x: Sequence[float], t: float | None = None):
+    def _predict_at(
+        self,
+        model,
+        x: Sequence[float],
+        t: float | None = None,
+        context: list[float] | None = None,
+    ):
         """Posterior mean and sd at ``x``, by default when it will be measured."""
         t = self._evaluation_time() if t is None else t
-        pt = torch.tensor([list(x) + [t]], **self._tkwargs)
-        mu, sd = posterior_mean_std(model, pt)
+        mu, sd = posterior_mean_std(model, self._point(x, t, context))
         return float(mu.reshape(-1)[0]), float(sd.reshape(-1)[0])
 
-    def suggest_validation(self) -> list[float]:
+    def suggest_validation(self, context: Sequence[float] | None = None) -> list[float]:
         """Return the optimiser's current best estimate of the optimum.
 
         Selects the input minimising an upper confidence bound on cost,
@@ -335,26 +371,31 @@ class DynamicBO(DynamicOptimizerBase):
         the two is the point of a validation iteration: it separates how well
         the optimiser understands the system from how lucky its exploration
         has been.
-        """
-        with self._isolated_rng():
-            return self._suggest_validation()
 
-    def _suggest_validation(self) -> list[float]:
+        ``context`` follows the rules of :meth:`suggest`. The estimate is the
+        best input for that context.
+        """
+        context = self._check_context(context)
+        with self._isolated_rng():
+            return self._suggest_validation(context)
+
+    def _suggest_validation(self, context: list[float] | None = None) -> list[float]:
         model = self._ensure_model()
         if model is None:
             x = self._fallback_point()
-            self._set_pending(x, is_validation=True)
+            self._set_pending(x, is_validation=True, context=context)
             return x
 
-        x = self._best_estimate(model)
-        self._set_pending(x, is_validation=True, prediction=self._predict_at(model, x))
+        x = self._best_estimate(model, context)
+        prediction = self._predict_at(model, x, context=context)
+        self._set_pending(x, is_validation=True, prediction=prediction, context=context)
         return x
 
-    def _best_estimate(self, model) -> list[float]:
+    def _best_estimate(self, model, context: list[float] | None = None) -> list[float]:
         t = self._acquisition_time()
         k = _z_score(1.0 - self.config.validation_confidence)
 
-        probe = self._visited_at(t)
+        probe = self._visited_at(t, context=context)
         mu, sd = posterior_mean_std(model, probe)
         bound = mu + k * sd
         best = int(torch.argmin(bound))
@@ -365,7 +406,7 @@ class DynamicBO(DynamicOptimizerBase):
 
         # Search the continuous domain, keeping the best visited input if the
         # search finds nothing better.
-        x, value = self._maximize(_NegatedUpperBound(model, k), t)
+        x, value = self._maximize(_NegatedUpperBound(model, k), t, context)
         return x if -value < float(bound[best]) else visited_best
 
     def _fallback_point(self) -> list[float]:
@@ -382,17 +423,24 @@ class DynamicBO(DynamicOptimizerBase):
         y: float,
         is_validation: bool | None = None,
         time: float | None = None,
+        context: Sequence[float] | None = None,
     ) -> Observation:
         """Record a measured cost for an input.
 
         The validation flag and prediction recorded for the last suggestion
         are attached only if ``x`` is that suggestion (to within a float32
         round trip).
+
+        ``context`` is the value of each context variable during the trial. It
+        is required for an optimiser built with ``context_bounds`` and must be
+        omitted otherwise. The prediction is attached only if the context also
+        matches the one the suggestion was made for.
         """
         x = self._check_x(x)
+        context = self._check_context(context)
         if not math.isfinite(y):
             raise ValueError(f"Cost must be finite, got {y}")
-        return self._record(x, float(y), is_validation, time)
+        return self._record(x, float(y), is_validation, time, context)
 
     # -- reporting ------------------------------------------------------
 
@@ -422,8 +470,9 @@ class DynamicBO(DynamicOptimizerBase):
 
     def __repr__(self) -> str:
         a = self.alpha
+        context = f"context_dim={self.context_dim}, " if self.context_dim else ""
         return (
-            f"DynamicBO(dim={self.dim}, n={self.num_observations}, "
+            f"DynamicBO(dim={self.dim}, {context}n={self.num_observations}, "
             f"alpha={'unfitted' if a is None else f'{a:.4f}'})"
         )
 

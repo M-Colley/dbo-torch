@@ -8,6 +8,10 @@ The model discounts past observations by ``alpha ** |t - t'|``, where ``alpha``
 is fitted from the data by marginal likelihood, so the optimiser infers how
 fast the system is changing instead of assuming it is stationary.
 
+Measured quantities that change the cost, such as the state of the person, can
+be declared as context variables. They enter the model as a further kernel
+factor and are held at their current values while the next input is chosen.
+
 See PROVENANCE.md for the method's origin and the papers to cite.
 """
 

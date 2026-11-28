@@ -57,9 +57,12 @@ class MOObservation:
     #: when known, at the time the measurement was taken.
     predicted_y: list[float] | None = None
     predicted_sd: list[float] | None = None
+    #: Value of each context variable during the trial. None for an optimiser
+    #: without context variables.
+    context: list[float] | None = None
 
     def as_dict(self) -> dict:
-        return {
+        out = {
             "iteration": self.iteration,
             "x": self.x,
             "y": self.y,
@@ -68,6 +71,9 @@ class MOObservation:
             "predicted_y": self.predicted_y,
             "predicted_sd": self.predicted_sd,
         }
+        if self.context is not None:
+            out["context"] = self.context
+        return out
 
 
 @dataclass
@@ -141,6 +147,11 @@ class DynamicMOBO(DynamicOptimizerBase):
     it, so observations worse than the reference point in any objective
     contribute nothing.
 
+    ``context_bounds`` declares context variables, exactly as in
+    :class:`~dbo_torch.optimizer.DynamicBO`: every objective's GP gains a
+    factor over the context, and :meth:`suggest` and :meth:`observe` take the
+    current ``context``.
+
     A run can be saved with :meth:`save` and resumed with :meth:`load`.
     """
 
@@ -152,8 +163,9 @@ class DynamicMOBO(DynamicOptimizerBase):
         bounds: Sequence[tuple[float, float]],
         ref_point: Sequence[float],
         config: MODBOConfig | None = None,
+        context_bounds: Sequence[tuple[float, float]] | None = None,
     ) -> None:
-        super().__init__(bounds, config or MODBOConfig())
+        super().__init__(bounds, config or MODBOConfig(), context_bounds)
 
         ref_point = [float(r) for r in ref_point]
         if len(ref_point) < 2:
@@ -211,36 +223,44 @@ class DynamicMOBO(DynamicOptimizerBase):
 
     # -- ask ------------------------------------------------------------
 
-    def suggest(self) -> list[float]:
+    def suggest(self, context: Sequence[float] | None = None) -> list[float]:
         """Return the next input to evaluate.
 
         Produces a seed point while seeding, a best-estimate input on a
         scheduled validation iteration, and a hypervolume-improvement
         candidate otherwise.
-        """
-        with self._isolated_rng():
-            return self._suggest()
 
-    def _suggest(self) -> list[float]:
+        ``context`` is the current value of each context variable. It is
+        required for an optimiser built with ``context_bounds`` and must be
+        omitted otherwise.
+        """
+        context = self._check_context(context)
+        with self._isolated_rng():
+            return self._suggest(context)
+
+    def _suggest(self, context: list[float] | None = None) -> list[float]:
         if self.is_validation_iteration():
-            return self._suggest_validation()
+            return self._suggest_validation(context)
 
         x = self._next_seed_point()
         if x is not None:
-            self._set_pending(x, is_validation=False)
+            self._set_pending(x, is_validation=False, context=context)
             return x
 
         model = self._ensure_models()
         if model is None:
             x = self._random_point()
-            self._set_pending(x, is_validation=False)
+            self._set_pending(x, is_validation=False, context=context)
             return x
 
-        x = self._optimize_acquisition(model)
-        self._set_pending(x, is_validation=False, prediction=self._predict_at(model, x))
+        x = self._optimize_acquisition(model, context)
+        prediction = self._predict_at(model, x, context=context)
+        self._set_pending(x, is_validation=False, prediction=prediction, context=context)
         return x
 
-    def _optimize_acquisition(self, model: ModelListGP) -> list[float]:
+    def _optimize_acquisition(
+        self, model: ModelListGP, context: list[float] | None = None
+    ) -> list[float]:
         """Maximise noisy expected hypervolume improvement at a fixed point in time.
 
         This is the scientific heart of the dynamic multi-objective step.
@@ -261,9 +281,13 @@ class DynamicMOBO(DynamicOptimizerBase):
         iteration re-tests one) are exact duplicates. They are removed: they
         add nothing to the front and make the joint baseline covariance
         singular.
+
+        With context variables the baseline's context columns are overwritten
+        to ``context`` in the same way, so the front being improved is the one
+        predicted for the current context.
         """
         t_acq = self._acquisition_time()
-        baseline = self._visited_at(t_acq, unique=True)
+        baseline = self._visited_at(t_acq, unique=True, context=context)
 
         # BoTorch maximises hypervolume; the objective negates every outcome
         # to map our minimisation problem into that frame, and the reference
@@ -281,10 +305,10 @@ class DynamicMOBO(DynamicOptimizerBase):
             ),
             prune_baseline=True,
         )
-        x, _ = self._maximize(acqf, t_acq)
+        x, _ = self._maximize(acqf, t_acq, context)
         return x
 
-    def suggest_validation(self) -> list[float]:
+    def suggest_validation(self, context: Sequence[float] | None = None) -> list[float]:
         """Return the optimiser's current best single estimate on the front.
 
         Restricted to already-evaluated inputs. Every visited input is scored
@@ -298,24 +322,29 @@ class DynamicMOBO(DynamicOptimizerBase):
         Records the per-objective prediction at the chosen point, at the time
         it will be measured, so the validation flag and prediction reach the
         observation whether this is called directly or by :meth:`suggest`.
-        """
-        with self._isolated_rng():
-            return self._suggest_validation()
 
-    def _suggest_validation(self) -> list[float]:
+        ``context`` follows the rules of :meth:`suggest`. Visited inputs are
+        scored for that context.
+        """
+        context = self._check_context(context)
+        with self._isolated_rng():
+            return self._suggest_validation(context)
+
+    def _suggest_validation(self, context: list[float] | None = None) -> list[float]:
         model = self._ensure_models()
         if model is None:
             x = self._fallback_point()
-            self._set_pending(x, is_validation=True)
+            self._set_pending(x, is_validation=True, context=context)
             return x
 
-        probe = self._visited_at(self._acquisition_time())
+        probe = self._visited_at(self._acquisition_time(), context=context)
         k = _z_score(1.0 - self.config.validation_confidence)
         means, sds = self._posterior_moments(model, probe)
 
         best = self._best_contributor(-(means + k * sds))
         x = probe[best, : self.dim].tolist()
-        self._set_pending(x, is_validation=True, prediction=self._predict_at(model, x))
+        prediction = self._predict_at(model, x, context=context)
+        self._set_pending(x, is_validation=True, prediction=prediction, context=context)
         return x
 
     def _best_contributor(self, neg_scores: Tensor) -> int:
@@ -361,12 +390,15 @@ class DynamicMOBO(DynamicOptimizerBase):
         return self._posterior_moments(model, X)[0]
 
     def _predict_at(
-        self, model: ModelListGP, x: Sequence[float], t: float | None = None
+        self,
+        model: ModelListGP,
+        x: Sequence[float],
+        t: float | None = None,
+        context: list[float] | None = None,
     ) -> tuple[list[float], list[float]]:
         """Per-objective mean and sd at ``x``, by default when it will be measured."""
         t = self._evaluation_time() if t is None else t
-        point = torch.tensor([list(x) + [t]], **self._tkwargs)
-        means, sds = self._posterior_moments(model, point)
+        means, sds = self._posterior_moments(model, self._point(x, t, context))
         return means[0].tolist(), sds[0].tolist()
 
     def _hypervolume(self, neg_Y: Tensor) -> float:
@@ -384,14 +416,21 @@ class DynamicMOBO(DynamicOptimizerBase):
         y: Sequence[float],
         is_validation: bool | None = None,
         time: float | None = None,
+        context: Sequence[float] | None = None,
     ) -> MOObservation:
         """Record one measured cost per objective for an input.
 
         The validation flag and prediction recorded for the last suggestion
         are attached only if ``x`` is that suggestion (to within a float32
         round trip).
+
+        ``context`` is the value of each context variable during the trial. It
+        is required for an optimiser built with ``context_bounds`` and must be
+        omitted otherwise. The prediction is attached only if the context also
+        matches the one the suggestion was made for.
         """
         x = self._check_x(x)
+        context = self._check_context(context)
 
         y = [float(v) for v in y]
         if len(y) != self.num_objectives:
@@ -399,11 +438,13 @@ class DynamicMOBO(DynamicOptimizerBase):
         if not all(math.isfinite(v) for v in y):
             raise ValueError(f"Costs must be finite, got {y}")
 
-        return self._record(x, y, is_validation, time)
+        return self._record(x, y, is_validation, time, context)
 
     # -- reporting ------------------------------------------------------
 
-    def pareto_front(self, at_current_time: bool = False) -> list[dict]:
+    def pareto_front(
+        self, at_current_time: bool = False, context: Sequence[float] | None = None
+    ) -> list[dict]:
         """Non-dominated visited designs, judged by raw or current-time values.
 
         With ``at_current_time=False`` the front is computed from the measured
@@ -421,7 +462,13 @@ class DynamicMOBO(DynamicOptimizerBase):
         Returns dicts with keys ``iteration``, ``x`` and ``y``, where ``y``
         holds measured values or posterior means respectively. Falls back to
         the raw front when no model has been fitted yet.
+
+        An optimiser with context variables needs ``context`` for the
+        current-time front: the visited inputs are re-scored for that context.
+        The raw front takes no context.
         """
+        if at_current_time:
+            context = self._check_context(context)
         if not self.observations:
             return []
 
@@ -431,7 +478,8 @@ class DynamicMOBO(DynamicOptimizerBase):
             with self._isolated_rng():
                 model = self._ensure_models()
             if model is not None:
-                scores = self._posterior_means(model, self._visited_at(self._acquisition_time()))
+                probe = self._visited_at(self._acquisition_time(), context=context)
+                scores = self._posterior_means(model, probe)
 
         mask = is_non_dominated(-scores)
         return [
@@ -481,13 +529,19 @@ class DynamicMOBO(DynamicOptimizerBase):
 
     @classmethod
     def _from_payload(cls, payload: dict, config):
-        return cls(bounds=payload["bounds"], ref_point=payload["ref_point"], config=config)
+        return cls(
+            bounds=payload["bounds"],
+            ref_point=payload["ref_point"],
+            config=config,
+            context_bounds=payload.get("context_bounds"),
+        )
 
     def __repr__(self) -> str:
         alphas = self.alphas
         shown = "unfitted" if alphas is None else "[" + ", ".join(f"{a:.4f}" for a in alphas) + "]"
+        context = f"context_dim={self.context_dim}, " if self.context_dim else ""
         return (
-            f"DynamicMOBO(dim={self.dim}, m={self.num_objectives}, "
+            f"DynamicMOBO(dim={self.dim}, {context}m={self.num_objectives}, "
             f"n={self.num_observations}, alphas={shown})"
         )
 
