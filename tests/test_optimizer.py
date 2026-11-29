@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import pytest
 import torch
@@ -426,6 +427,27 @@ def test_other_code_cannot_perturb_a_run():
         return xs
 
     assert run(interleave=True) == run(interleave=False)
+
+
+def test_suggestions_do_not_depend_on_the_warning_filters():
+    """BoTorch redraws flat raw samples only if it can record its own
+    BadInitialCandidatesWarning. Without the pin in ``_maximize`` the
+    suggestions of this run under an "ignore" filter differed from iteration 6
+    on, the first acquisition after a validation iteration."""
+
+    def suggestions(action: str) -> list[list[float]]:
+        with warnings.catch_warnings():
+            warnings.simplefilter(action)
+            opt = make_optimizer(validation_every=5)
+            objective = drifting_objective(noise=0.05)
+            xs = []
+            for _ in range(8):
+                x = opt.suggest()
+                xs.append(x)
+                opt.observe(x, objective(x))
+        return xs
+
+    assert suggestions("ignore") == suggestions("default")
 
 
 # -- predictions --------------------------------------------------------

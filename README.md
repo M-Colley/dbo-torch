@@ -257,6 +257,14 @@ Each optimiser owns its random-number generator. A run is a function of its
 global generator, so a DBO arm and a BO arm in one process cannot perturb each
 other, whatever order they run in.
 
+A run does not depend on the warning filters either. BoTorch redraws its raw
+samples when the acquisition function is flat over them, and it detects that
+only by recording its own `BadInitialCandidatesWarning`. Under
+`python -W ignore` it would record nothing and keep the first draw. The
+acquisition search therefore holds the filter for that warning at Python's
+default, and BoTorch's final warning that no useful raw sample was found is
+shown even under `-W ignore`.
+
 `save()` writes the full configuration, library versions, the outstanding
 suggestion and the generator state, atomically. `load()` resumes:
 
