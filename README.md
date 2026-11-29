@@ -92,6 +92,60 @@ That error is a direct measure of model quality, independent of exploration
 luck. It is the quantity that most clearly separates DBO from BO as a run
 progresses.
 
+### Context variables
+
+Some drift has a measurable cause. The last symptom rating, a fatigue score or
+the difficulty of the coming trial changes the cost of an input, and the
+optimiser chooses none of them. Declare such quantities as context variables
+and pass their current values with every call:
+
+```python
+opt = DynamicBO(
+    bounds=[(0.0, 1.0)],                         # one control parameter
+    context_bounds=[(0.0, 10.0), (0.0, 2.0)],    # two context variables
+)
+
+for trial in trials:
+    context = [trial.last_rating, trial.road_amplitude]
+    x = opt.suggest(context=context)             # best input for this context
+    opt.observe(x, run_one_trial(x), context=context)
+```
+
+The covariance gains a factor over the context:
+
+$$k\big((u,c,t),(u',c',t')\big) = k_u(u,u') \cdot k_c(c,c') \cdot \alpha^{|t-t'|}$$
+
+`k_c` has one length scale per context variable, fitted with the other
+hyperparameters, and the kernel family of `model.spatial_kernel`. Each context
+length scale is bounded below at 2.5 % of the variable's range, the floor
+BoTorch applies to its default kernels. A context with few distinct values,
+such as a rating on an integer scale, can otherwise be fitted with a length
+scale near zero, where the covariance matrix stops being positive definite.
+
+The acquisition search covers the control parameters. Context and time are
+held at their current values, and expected improvement is measured against the
+lowest cost the model predicts for the current context. A recorded prediction
+stays with an observation only if the input and the context both match the
+suggestion.
+
+`context_bounds` gives the expected range of each variable. The range scales
+the variable to the unit interval for fitting, as `bounds` does for the control
+parameters. Measured values outside the range are accepted.
+
+A context that never varies leaves the model unchanged: `k_c` is then one for
+every pair of observations, and the posterior equals that of an optimiser
+without context. Without `context_bounds` the optimiser, its suggestions and
+its saved files are the same as before. `DynamicMOBO` takes the same
+arguments, and its drift-adjusted front is computed for a given context with
+`opt.pareto_front(at_current_time=True, context=context)`.
+
+Two limits apply. First, the optimiser is myopic. It returns the best input for
+the context it is given and makes no plan for the effect of that input on later
+contexts. When the optimiser's own choices drive the state, as with
+accumulating symptoms, each suggestion is a one-step decision. Second, each
+context variable adds a length scale that is estimated from the observations
+of the run, and with few observations that estimate is uncertain.
+
 ---
 
 ## Does it work?
@@ -304,7 +358,8 @@ of your input space drift at different rates, or the drift is endogenous
 (driven by the exposure the optimiser itself produces, rather than by time),
 this model is misspecified in a way that a fitted `α` will not reveal. It will
 still usually beat a stationary model, but the fit is doing something cruder
-than it appears.
+than it appears. If a measured quantity tracks the cause of the drift, pass it
+as a [context variable](#context-variables).
 
 ---
 
@@ -315,8 +370,9 @@ preference is that the primary citation is the computational paper:
 
 ```bibtex
 @article{kim2025dbo,
-  author  = {Kim, GilHwan and Sergi, Fabrizio},
-  title   = {Dynamic {Bayesian} optimization for non-stationary systems},
+  author  = {Kim, GilHwan and Chishty, Haider Ali and Sergi, Fabrizio},
+  title   = {Using dynamic {Bayesian} optimization to induce desired effects in
+             the presence of motor learning: a simulation study},
   journal = {Computer Methods in Biomechanics and Biomedical Engineering},
   year    = {2025},
   doi     = {10.1080/10255842.2025.2595150}

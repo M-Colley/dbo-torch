@@ -1,11 +1,11 @@
 """Machinery shared by the single- and multi-objective optimisers.
 
 Everything here is independent of how many objectives there are: the domain,
-the seeding schedule, validation scheduling, the record of what was suggested
-(so a prediction is only ever attached to the input it was made for),
-random-number isolation, the refit/carry-over model lifecycle, and saving and
-resuming a run. It lives in one place deliberately: fixes made to one
-optimiser previously failed to reach the other.
+the context variables, the seeding schedule, validation scheduling, the record
+of what was suggested (so a prediction is only ever attached to the input it
+was made for), random-number isolation, the refit/carry-over model lifecycle,
+and saving and resuming a run. It lives in one place deliberately: fixes made
+to one optimiser previously failed to reach the other.
 """
 
 from __future__ import annotations
@@ -42,25 +42,28 @@ class DynamicOptimizerBase:
     _observation_type: type
     _config_type: type
 
-    def __init__(self, bounds: Sequence[tuple[float, float]], config) -> None:
+    def __init__(
+        self,
+        bounds: Sequence[tuple[float, float]],
+        config,
+        context_bounds: Sequence[tuple[float, float]] | None = None,
+    ) -> None:
         self.config = config
         self._tkwargs = {"dtype": config.dtype, "device": config.device}
 
-        bounds_t = torch.tensor(
-            [[lo for lo, _ in bounds], [hi for _, hi in bounds]], **self._tkwargs
-        )
-        if not torch.all(bounds_t[1] > bounds_t[0]):
-            raise ValueError(f"Each bound must have hi > lo; got {list(bounds)}")
+        self.bounds = self._bounds_tensor(bounds, "bound")
+        self.dim = self.bounds.size(-1)
 
-        self.bounds = bounds_t
-        self.dim = bounds_t.size(-1)
+        #: Expected range of each context variable, ``(2, m)``. ``m = 0``
+        #: without context variables. The range scales the context to the unit
+        #: cube for fitting. Values outside it are accepted.
+        self.context_bounds = self._bounds_tensor(context_bounds or [], "context bound")
+        self.context_dim = self.context_bounds.size(-1)
 
         if config.seed_points is not None:
             for p in config.seed_points:
                 if len(p) != self.dim:
-                    raise ValueError(
-                        f"Each seed point needs {self.dim} values, got {len(p)}: {p}"
-                    )
+                    raise ValueError(f"Each seed point needs {self.dim} values, got {len(p)}: {p}")
 
         # A private generator: the optimiser never reseeds or consumes torch's
         # global one. See _isolated_rng.
@@ -73,6 +76,15 @@ class DynamicOptimizerBase:
         self.observations: list = []
         self._pending: dict | None = None
         self._model_stale = True
+
+    def _bounds_tensor(self, bounds: Sequence[tuple[float, float]], what: str) -> Tensor:
+        """Lower and upper limits as a ``(2, k)`` tensor, checked for ``hi > lo``."""
+        bounds_t = torch.tensor(
+            [[lo for lo, _ in bounds], [hi for _, hi in bounds]], **self._tkwargs
+        )
+        if not torch.all(bounds_t[1] > bounds_t[0]):
+            raise ValueError(f"Each {what} must have hi > lo; got {list(bounds)}")
+        return bounds_t
 
     # -- state ----------------------------------------------------------
 
@@ -130,15 +142,35 @@ class DynamicOptimizerBase:
         return self._current_time() + 1.0
 
     def _train_X(self) -> Tensor:
-        """Observed inputs with their time column, ``(n, d + 1)``."""
-        return torch.tensor([o.x + [o.time] for o in self.observations], **self._tkwargs)
+        """Observed inputs, their context and their time, ``(n, d + m + 1)``."""
+        rows = [[*o.x, *(o.context or ()), o.time] for o in self.observations]
+        return torch.tensor(rows, **self._tkwargs)
 
-    def _visited_at(self, t: float, unique: bool = False) -> Tensor:
-        """Observed inputs with the time column overwritten to ``t``."""
+    def _fixed_columns(self, t: float, context: Sequence[float] | None) -> list[float]:
+        """Values of the columns that are never searched over: context, then time."""
+        context = [] if context is None else list(context)
+        if len(context) != self.context_dim:
+            raise ValueError(f"Expected {self.context_dim} context values, got {len(context)}")
+        return [*context, t]
+
+    def _point(self, x: Sequence[float], t: float, context: Sequence[float] | None) -> Tensor:
+        """One model input row: ``x``, then ``context``, then time ``t``."""
+        return torch.tensor([[*x, *self._fixed_columns(t, context)]], **self._tkwargs)
+
+    def _visited_at(
+        self, t: float, unique: bool = False, context: Sequence[float] | None = None
+    ) -> Tensor:
+        """Observed inputs as they would score at time ``t`` in ``context``.
+
+        The time column is overwritten to ``t`` and the context columns to
+        ``context``, so every visited input is judged under the conditions of
+        the coming trial, whatever conditions it was measured under.
+        """
         X = self._train_X()[:, : self.dim]
         if unique:
             X = torch.unique(X, dim=0)
-        return torch.cat([X, torch.full((X.size(0), 1), t, **self._tkwargs)], dim=-1)
+        fixed = torch.tensor(self._fixed_columns(t, context), **self._tkwargs)
+        return torch.cat([X, fixed.expand(X.size(0), -1)], dim=-1)
 
     def _random_point(self) -> list[float]:
         lo, hi = self.bounds[0], self.bounds[1]
@@ -182,29 +214,29 @@ class DynamicOptimizerBase:
         x: Sequence[float],
         is_validation: bool,
         prediction: tuple | None = None,
+        context: Sequence[float] | None = None,
     ) -> None:
         """Remember what was suggested, and what the model expects to measure."""
         pending = {"x": list(x), "is_validation": is_validation}
+        if context is not None:
+            pending["context"] = list(context)
         if prediction is not None:
             pending["predicted_y"], pending["predicted_sd"] = prediction
         self._pending = pending
 
-    def _claim_pending(self, x: Sequence[float]) -> dict:
-        """Pending state if ``x`` is the input last suggested, else ``{}``.
+    def _claim_pending(self, x: Sequence[float], context: Sequence[float] | None = None) -> dict:
+        """Pending state if ``x`` in ``context`` is what was last suggested, else ``{}``.
 
         Pending state (the prediction, the validation flag) belongs to the
-        point that was suggested. If the caller evaluated something else,
-        attaching it would label the record with a prediction for a different
-        input. Claiming clears it either way.
+        point that was suggested, in the context it was suggested for. If the
+        caller evaluated something else, or under another context, attaching
+        it would label the record with a prediction for a different input.
+        Claiming clears it either way.
         """
         pending, self._pending = self._pending or {}, None
-        pending_x = pending.get("x")
-        if pending_x is None or len(pending_x) != len(x):
+        if "x" not in pending:
             return {}
-        if all(
-            math.isclose(a, b, rel_tol=_MATCH_RTOL, abs_tol=_MATCH_ATOL)
-            for a, b in zip(pending_x, x, strict=True)
-        ):
+        if _matches(pending["x"], x) and _matches(pending.get("context"), context):
             return pending
         return {}
 
@@ -214,8 +246,35 @@ class DynamicOptimizerBase:
             raise ValueError(f"Expected {self.dim} input values, got {len(x)}: {x}")
         return x
 
-    def _record(self, x: list[float], y, is_validation: bool | None, time: float | None):
-        pending = self._claim_pending(x)
+    def _check_context(self, context: Sequence[float] | None) -> list[float] | None:
+        """Validated context values, or None for an optimiser without context."""
+        values = [] if context is None else list(map(float, context))
+        if self.context_dim == 0:
+            if values:
+                raise ValueError(
+                    "This optimiser has no context variables, so context must be omitted; "
+                    f"got {values}. Pass context_bounds to the constructor to use context."
+                )
+            return None
+        if len(values) != self.context_dim:
+            raise ValueError(
+                f"Expected {self.context_dim} context values, got {len(values)}: {values}. "
+                "An optimiser built with context_bounds needs context=[...] on every "
+                "suggest and observe call."
+            )
+        if not all(map(math.isfinite, values)):
+            raise ValueError(f"Context values must be finite, got {values}")
+        return values
+
+    def _record(
+        self,
+        x: list[float],
+        y,
+        is_validation: bool | None,
+        time: float | None,
+        context: list[float] | None = None,
+    ):
+        pending = self._claim_pending(x, context)
         if is_validation is None:
             is_validation = bool(pending.get("is_validation", False))
 
@@ -228,6 +287,7 @@ class DynamicOptimizerBase:
             is_validation=is_validation,
             predicted_y=pending.get("predicted_y"),
             predicted_sd=pending.get("predicted_sd"),
+            context=context,
         )
         self.observations.append(obs)
         self._model_stale = True
@@ -247,7 +307,13 @@ class DynamicOptimizerBase:
         so carried signal and noise scales are approximate in the new units.
         """
         refit = previous is None or self.num_observations % max(1, self.config.refit_every) == 0
-        model = build_model(X, Y, self.config.model, bounds=self.bounds)
+        model = build_model(
+            X,
+            Y,
+            self.config.model,
+            bounds=torch.cat([self.bounds, self.context_bounds], dim=-1),
+            context_dim=self.context_dim,
+        )
         if previous is not None and (not refit or self.config.warm_start):
             model.load_state_dict(_hyperparameter_state(previous), strict=False)
         if refit:
@@ -256,14 +322,19 @@ class DynamicOptimizerBase:
 
     # -- acquisition ----------------------------------------------------
 
-    def _maximize(self, acq_function, t: float) -> tuple[list[float], float]:
+    def _maximize(
+        self, acq_function, t: float, context: Sequence[float] | None = None
+    ) -> tuple[list[float], float]:
         """Maximise an acquisition function over the domain at fixed time ``t``.
 
         The candidate space is the control parameters only; the time
         coordinate is pinned, since we are choosing what to try, not when.
+        Context variables are pinned to ``context`` as well, because they are
+        measured before the trial.
         """
+        fixed = self._fixed_columns(t, context)
         full_bounds = torch.cat(
-            [self.bounds, torch.tensor([[t], [t]], **self._tkwargs)], dim=-1
+            [self.bounds, torch.tensor([fixed, fixed], **self._tkwargs)], dim=-1
         )
         candidate, value = optimize_acqf(
             acq_function=acq_function,
@@ -271,7 +342,7 @@ class DynamicOptimizerBase:
             q=1,
             num_restarts=self.config.num_restarts,
             raw_samples=self.config.raw_samples,
-            fixed_features={self.dim: t},
+            fixed_features={self.dim + i: v for i, v in enumerate(fixed)},
             # All restarts in one batch. For q = 1 and study-sized data this
             # is about twice as fast as smaller batches, with the same optimum.
             options={"batch_limit": self.config.num_restarts, "maxiter": 200},
@@ -284,7 +355,9 @@ class DynamicOptimizerBase:
         """Run a full closed loop against a callable objective.
 
         Convenience for simulation and testing. In a real study the ask/tell
-        methods are driven by the experiment instead.
+        methods are driven by the experiment instead. An optimiser with
+        context variables needs a context per iteration and has to be driven
+        through :meth:`suggest` and :meth:`observe`.
         """
         for _ in range(num_iterations):
             x = self.suggest()
@@ -309,15 +382,24 @@ class DynamicOptimizerBase:
         suggestion and the random-number state alongside the observations.
         The file is written to a temporary name and then moved into place, so
         a crash mid-write never leaves a truncated record.
+
+        Context keys (``context_bounds``, and ``context`` on each observation
+        and on the pending suggestion) are written only by an optimiser with
+        context variables. A run without them has the same layout as before
+        context variables existed.
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         rng_state = self._generator.get_state().numpy().tobytes()
+        context_keys = {}
+        if self.context_dim:
+            context_keys["context_bounds"] = self.context_bounds.T.tolist()
         payload = {
             "format": _SAVE_FORMAT,
             "kind": type(self).__name__,
             "versions": _versions(),
             "bounds": self.bounds.T.tolist(),
+            **context_keys,
             **self._summary(),
             "config": _config_to_dict(self.config),
             "observations": self.history(),
@@ -331,7 +413,9 @@ class DynamicOptimizerBase:
 
     @classmethod
     def _from_payload(cls, payload: dict, config):
-        return cls(bounds=payload["bounds"], config=config)
+        return cls(
+            bounds=payload["bounds"], config=config, context_bounds=payload.get("context_bounds")
+        )
 
     @classmethod
     def load(cls, path: str | Path):
@@ -358,6 +442,20 @@ class DynamicOptimizerBase:
             opt._generator.set_state(torch.frombuffer(raw, dtype=torch.uint8).clone())
         opt._model_stale = True
         return opt
+
+
+def _matches(suggested: Sequence[float] | None, given: Sequence[float] | None) -> bool:
+    """Whether two value lists agree to within a float32 round trip.
+
+    Two absent lists agree: an optimiser without context variables stores no
+    context with a suggestion and receives none with an observation.
+    """
+    if suggested is None or given is None:
+        return suggested is None and given is None
+    return len(suggested) == len(given) and all(
+        math.isclose(a, b, rel_tol=_MATCH_RTOL, abs_tol=_MATCH_ATOL)
+        for a, b in zip(suggested, given, strict=True)
+    )
 
 
 def _hyperparameter_state(model) -> dict[str, Tensor]:

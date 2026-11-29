@@ -98,9 +98,7 @@ class TemporalDecayKernel(Kernel):
             if parameterization == "decay":
                 # exp/log rather than the GPyTorch default softplus, so the
                 # search geometry matches the reference implementation.
-                alpha_constraint = GreaterThan(
-                    0.0, transform=torch.exp, inv_transform=torch.log
-                )
+                alpha_constraint = GreaterThan(0.0, transform=torch.exp, inv_transform=torch.log)
             else:
                 alpha_constraint = Interval(_ALPHA_FLOOR, 1.0)
 
@@ -154,9 +152,7 @@ class TemporalDecayKernel(Kernel):
             # NaN gradients. Keep strictly inside the open interval.
             eps = torch.finfo(raw_natural.dtype).eps
             width = 1.0 - _ALPHA_FLOOR
-            raw_natural = raw_natural.clamp(
-                min=_ALPHA_FLOOR + eps * width, max=1.0 - eps * width
-            )
+            raw_natural = raw_natural.clamp(min=_ALPHA_FLOOR + eps * width, max=1.0 - eps * width)
 
         self.initialize(
             raw_alpha=self.raw_alpha_constraint.inverse_transform(
@@ -210,6 +206,5 @@ class TemporalDecayKernel(Kernel):
         values = [f"{v:g}" for v in self.alpha.detach().flatten().tolist()]
         alpha = values[0] if len(values) == 1 else "[" + ", ".join(values) + "]"
         return (
-            f"{self.__class__.__name__}("
-            f"alpha={alpha}, parameterization={self.parameterization!r})"
+            f"{self.__class__.__name__}(alpha={alpha}, parameterization={self.parameterization!r})"
         )

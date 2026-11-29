@@ -103,9 +103,7 @@ def test_spatial_kernel_choices(kernel):
 @pytest.mark.parametrize("parameterization", ["decay", "direct"])
 def test_alpha_parameterizations_both_fit(parameterization):
     X, Y = drifting_data(seed=3)
-    model = fit_model(
-        build_model(X, Y, DBOModelConfig(alpha_parameterization=parameterization))
-    )
+    model = fit_model(build_model(X, Y, DBOModelConfig(alpha_parameterization=parameterization)))
     assert 0.0 < get_alpha(model) < 1.0
 
 

@@ -170,9 +170,7 @@ def test_current_time_front_differs_from_raw(drift_run):
 
     if set(raw) != set(now):
         return
-    gaps = [
-        abs(raw[i][k] - now[i][k]) for i in raw for k in range(2)
-    ]
+    gaps = [abs(raw[i][k] - now[i][k]) for i in raw for k in range(2)]
     assert max(gaps) > 0.5
 
 
@@ -246,9 +244,7 @@ def test_repr_is_informative(drift_run):
 
 
 def test_acquisition_iterations_record_predictions(drift_run):
-    acquisition = [
-        o for o in drift_run.observations if not o.is_validation and o.iteration > 3
-    ]
+    acquisition = [o for o in drift_run.observations if not o.is_validation and o.iteration > 3]
     assert acquisition
     for obs in acquisition:
         assert len(obs.predicted_y) == 2
@@ -259,9 +255,7 @@ def test_acquisition_iterations_record_predictions(drift_run):
 
 
 def test_stationary_baseline_pins_every_alpha():
-    opt = DynamicMOBO(
-        bounds=BOUNDS, ref_point=REF_POINT, config=as_stationary_mo(fast_config())
-    )
+    opt = DynamicMOBO(bounds=BOUNDS, ref_point=REF_POINT, config=as_stationary_mo(fast_config()))
     opt.run(drifting_biobjective(noise=0.05, n=8), 8)
     assert opt.alphas == [1.0, 1.0]
 
@@ -296,15 +290,15 @@ def test_refit_every_preserves_fitted_hyperparameters():
 
     opt.run(objective, 3)
     opt._ensure_models()  # n = 3: refit
-    fitted = [m.covar_module.kernels[0].base_kernel.lengthscale.detach().clone()
-              for m in opt._models]
+    fitted = [
+        m.covar_module.kernels[0].base_kernel.lengthscale.detach().clone() for m in opt._models
+    ]
     fitted_alphas = opt.alphas
 
     x = opt.suggest()
     opt.observe(x, objective(x))  # n = 4: stale, no refit due
     opt._ensure_models()
-    carried = [m.covar_module.kernels[0].base_kernel.lengthscale.detach()
-               for m in opt._models]
+    carried = [m.covar_module.kernels[0].base_kernel.lengthscale.detach() for m in opt._models]
 
     for got, expected in zip(carried, fitted, strict=True):
         torch.testing.assert_close(got, expected)

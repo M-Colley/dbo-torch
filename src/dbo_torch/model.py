@@ -8,6 +8,12 @@ appended time column. All hyperparameters, including the temporal decay rate
 The time column is deliberately left out of input normalisation: ``alpha`` is
 defined as a per-unit-time decay, so rescaling time would silently rescale the
 meaning of the fitted value and break comparability with published results.
+
+Context variables are optional. They are measured quantities that change the
+cost and that the optimiser does not choose, such as the state of the person
+or a known property of the next trial. Their columns sit between the control
+parameters and the time column. They add a third factor to the covariance,
+with one lengthscale per context variable.
 """
 
 from __future__ import annotations
@@ -35,6 +41,15 @@ __all__ = ["DBOModelConfig", "build_model", "fit_model"]
 # fall below this, whatever the scale of the data.
 _REFERENCE_MIN_NOISE_SD = 1e-6
 
+# Lower bound on each context lengthscale, as a fraction of the variable's
+# range. BoTorch puts the same floor on the lengthscales of its default
+# kernels. A context that takes few distinct values (a rating on an integer
+# scale, say) can otherwise be fitted with a lengthscale near zero. Such a fit
+# relates no two distinct context values, and the inputs divided by it are so
+# large that their squared distances lose all precision, at which point the
+# covariance matrix stops being positive definite.
+_CONTEXT_LENGTHSCALE_FLOOR = 2.5e-2
+
 
 @dataclass
 class DBOModelConfig:
@@ -50,6 +65,8 @@ class DBOModelConfig:
     """
 
     #: Spatial covariance: ``"rbf"`` (squared exponential) or ``"matern52"``.
+    #: The factor over context variables, when there are any, uses the same
+    #: family.
     spatial_kernel: str = "rbf"
 
     #: How ``alpha`` is presented to the fitting routine. See
@@ -59,10 +76,11 @@ class DBOModelConfig:
     #: Starting value for ``alpha``, in ``(0, 1)``.
     initial_alpha: float = 0.99
 
-    #: Scale control parameters to the unit cube before fitting. Never applied
-    #: to the time column. When :func:`build_model` is given the domain bounds
-    #: (the optimisers always pass them) the domain maps to the unit cube;
-    #: otherwise the range is learned from the training inputs.
+    #: Scale control parameters and context variables to the unit cube before
+    #: fitting. Never applied to the time column. When :func:`build_model` is
+    #: given the domain bounds (the optimisers always pass them) the domain
+    #: maps to the unit cube; otherwise the range is learned from the training
+    #: inputs.
     normalize_inputs: bool = True
 
     #: Centre and scale observed costs before fitting.
@@ -129,65 +147,102 @@ class _DBOSingleTaskGP(SingleTaskGP):
         super().__init__(*args, **kwargs)
 
 
+def _ard_kernel(name: str, dims: list[int], **kwargs):
+    """A kernel of family ``name`` with one lengthscale per column in ``dims``."""
+    if name == "rbf":
+        return RBFKernel(ard_num_dims=len(dims), active_dims=dims, **kwargs)
+    if name == "matern52":
+        return MaternKernel(nu=2.5, ard_num_dims=len(dims), active_dims=dims, **kwargs)
+    raise ValueError(f"spatial_kernel must be 'rbf' or 'matern52', got {name!r}")
+
+
+def _domain_width(train_X: Tensor, bounds: Tensor | None, n_columns: int) -> Tensor:
+    """Width of the first ``n_columns`` input columns: of the domain when
+    ``bounds`` is given, of the data otherwise."""
+    if bounds is not None:
+        return bounds[1] - bounds[0]
+    searched = train_X[:, :n_columns]
+    return searched.max(dim=0).values - searched.min(dim=0).values
+
+
 def build_model(
     train_X: Tensor,
     train_Y: Tensor,
     config: DBOModelConfig | None = None,
     bounds: Tensor | None = None,
+    context_dim: int = 0,
 ) -> SingleTaskGP:
     """Construct the DBO GP.
 
     Parameters
     ----------
     train_X:
-        ``(n, d + 1)`` tensor. The first ``d`` columns are control parameters;
-        the final column is the time coordinate.
+        ``(n, d + m + 1)`` tensor. The first ``d`` columns are control
+        parameters, the next ``m = context_dim`` columns are context
+        variables, and the final column is the time coordinate.
     train_Y:
         ``(n, 1)`` tensor of observed costs.
     config:
         Model settings. Defaults to :class:`DBOModelConfig`.
     bounds:
-        Optional ``(2, d)`` tensor of lower and upper bounds on the control
-        parameters. Input normalisation then maps this domain onto the unit
-        cube, so a fitted lengthscale means the same thing at every iteration.
-        Without it the normalising range is learned from ``train_X`` and
-        shifts as data arrive.
+        Optional ``(2, d + m)`` tensor of lower and upper bounds on the
+        control parameters and the context variables. Input normalisation then
+        maps this domain onto the unit cube, so a fitted lengthscale means the
+        same thing at every iteration. Without it the normalising range is
+        learned from ``train_X`` and shifts as data arrive.
+    context_dim:
+        Number of context columns ``m``. With ``m > 0`` the covariance gains a
+        factor over the context, ``k_u(u, u') * k_c(c, c') * alpha ** |t - t'|``.
+        The context factor has one lengthscale per context variable and the
+        kernel family of ``config.spatial_kernel``. Each context lengthscale
+        is bounded below at 2.5 % of the variable's range.
     """
     config = config or DBOModelConfig()
 
+    if context_dim < 0:
+        raise ValueError(f"context_dim must not be negative, got {context_dim}")
     if train_X.dim() != 2:
         raise ValueError(f"train_X must be 2-dimensional, got shape {tuple(train_X.shape)}")
-    if train_X.size(-1) < 2:
-        raise ValueError(
-            "train_X needs at least two columns: one control parameter and one "
-            f"time column. Got {train_X.size(-1)}."
-        )
+    if train_X.size(-1) < 2 + context_dim:
+        needed = "two columns: one control parameter and one time column"
+        if context_dim:
+            needed = (
+                f"{2 + context_dim} columns: one control parameter, {context_dim} for "
+                "the context and one time column"
+            )
+        raise ValueError(f"train_X needs at least {needed}. Got {train_X.size(-1)}.")
     if train_Y.dim() != 2 or train_Y.size(-1) != 1:
         raise ValueError(f"train_Y must have shape (n, 1), got {tuple(train_Y.shape)}")
 
     n_total = train_X.size(-1)
-    d = n_total - 1
+    time_dim = n_total - 1
+    d = time_dim - context_dim
     spatial_dims = list(range(d))
-    time_dim = d
+    context_dims = list(range(d, time_dim))
 
     if bounds is not None:
         bounds = torch.as_tensor(bounds).to(train_X)
-        if bounds.shape != (2, d):
-            raise ValueError(f"bounds must have shape (2, {d}), got {tuple(bounds.shape)}")
+        if bounds.shape != (2, time_dim):
+            raise ValueError(f"bounds must have shape (2, {time_dim}), got {tuple(bounds.shape)}")
 
-    if config.spatial_kernel == "rbf":
-        base = RBFKernel(ard_num_dims=d, active_dims=spatial_dims)
-    elif config.spatial_kernel == "matern52":
-        base = MaternKernel(nu=2.5, ard_num_dims=d, active_dims=spatial_dims)
-    else:
-        raise ValueError(
-            f"spatial_kernel must be 'rbf' or 'matern52', got {config.spatial_kernel!r}"
-        )
-
+    base = _ard_kernel(config.spatial_kernel, spatial_dims)
     scale = ScaleKernel(base)
     covar_module = scale
+    context = None
+    if context_dims:
+        # The floor is in the units the kernel sees: the unit cube after
+        # normalisation, the range of each variable otherwise.
+        floor = torch.full((context_dim,), _CONTEXT_LENGTHSCALE_FLOOR)
+        if not config.normalize_inputs:
+            width = _domain_width(train_X, bounds, time_dim)[d:].to(floor)
+            floor = floor * torch.where(width > 0, width, torch.ones_like(width))
+        # No second ScaleKernel: the product has one signal variance.
+        context = _ard_kernel(
+            config.spatial_kernel, context_dims, lengthscale_constraint=GreaterThan(floor)
+        )
+        covar_module = covar_module * context
     if not config.stationary:
-        covar_module = scale * TemporalDecayKernel(
+        covar_module = covar_module * TemporalDecayKernel(
             parameterization=config.alpha_parameterization,
             initial_alpha=config.initial_alpha,
             active_dims=[time_dim],
@@ -214,7 +269,7 @@ def build_model(
 
     input_transform = None
     if config.normalize_inputs:
-        input_transform = Normalize(d=n_total, indices=spatial_dims, bounds=bounds)
+        input_transform = Normalize(d=n_total, indices=spatial_dims + context_dims, bounds=bounds)
     outcome_transform = Standardize(m=1) if config.standardize_outcome else None
 
     model = _DBOSingleTaskGP(
@@ -231,15 +286,14 @@ def build_model(
         # Half the domain width, as the reference does; in normalised
         # coordinates the domain is the unit cube, so that is 0.5.
         if config.normalize_inputs:
-            lengthscale = torch.full((d,), 0.5)
+            lengthscale = torch.full((time_dim,), 0.5)
         else:
-            if bounds is not None:
-                width = bounds[1] - bounds[0]
-            else:
-                spatial = train_X[:, :d]
-                width = spatial.max(dim=0).values - spatial.min(dim=0).values
+            width = _domain_width(train_X, bounds, time_dim)
             lengthscale = torch.where(width > 0, width / 2, torch.ones_like(width))
-        base.lengthscale = lengthscale.to(train_X).reshape(1, d)
+        lengthscale = lengthscale.to(train_X)
+        base.lengthscale = lengthscale[:d].reshape(1, d)
+        if context is not None:
+            context.lengthscale = lengthscale[d:].reshape(1, context_dim)
 
         sigma_f = outcome_sd / math.sqrt(2.0)
         if not math.isfinite(sigma_f) or sigma_f == 0.0:
@@ -271,12 +325,19 @@ def get_alpha(model: SingleTaskGP) -> float:
     return float(kernel.alpha.detach().reshape(-1)[0])
 
 
-def _spatial_kernel(model):
-    """The kernel carrying the control-parameter lengthscales, if any."""
+def _lengthscale_kernels(model) -> list:
+    """The kernels carrying lengthscales: control parameters first, then context."""
     covar = getattr(model, "covar_module", None)
     if covar is None:
-        return None
-    return next((m for m in covar.modules() if isinstance(m, (RBFKernel, MaternKernel))), None)
+        return []
+    return [m for m in covar.modules() if isinstance(m, (RBFKernel, MaternKernel))]
+
+
+def _start_lengthscale(kernel, value: Tensor) -> None:
+    """Start a fit from lengthscale ``value``, moved just inside the kernel's
+    lower bound if a scaled start falls below it."""
+    lower = kernel.raw_lengthscale_constraint.lower_bound.to(value)
+    kernel.lengthscale = torch.maximum(value, 1.01 * lower)
 
 
 def _state(model) -> dict[str, Tensor]:
@@ -309,7 +370,9 @@ def fit_model(
     With several ``lengthscale_starts``, fits once per factor, each time
     starting from the model's current hyperparameters with the lengthscales
     scaled by that factor, and keeps the fit with the highest marginal
-    likelihood. The default fits once, from the current hyperparameters.
+    likelihood. The factor applies to the lengthscales of the control
+    parameters and of the context variables alike. The default fits once, from
+    the current hyperparameters.
 
     GP fitting on human-in-the-loop data fails intermittently: the cost
     function in the source paper has a kink at the optimum, which makes the
@@ -327,18 +390,20 @@ def fit_model(
     if not starts or not all(f > 0 for f in starts):
         raise ValueError(f"lengthscale_starts must be positive factors, got {starts}")
 
-    spatial = _spatial_kernel(model)
-    if spatial is None or len(starts) == 1:
-        if spatial is not None and starts[0] != 1.0:
-            spatial.lengthscale = spatial.lengthscale.detach() * starts[0]
+    kernels = _lengthscale_kernels(model)
+    if not kernels or len(starts) == 1:
+        if starts[0] != 1.0:
+            for kernel in kernels:
+                _start_lengthscale(kernel, kernel.lengthscale.detach() * starts[0])
         return _fit_once(model, max_attempts, noise_growth, alpha_jitter)
 
     initial = _state(model)
-    lengthscale = spatial.lengthscale.detach().clone()
+    lengthscales = [kernel.lengthscale.detach().clone() for kernel in kernels]
     best_value, best_state = -math.inf, None
     for factor in starts:
         model.load_state_dict(initial)
-        spatial.lengthscale = lengthscale * factor
+        for kernel, lengthscale in zip(kernels, lengthscales, strict=True):
+            _start_lengthscale(kernel, lengthscale * factor)
         _fit_once(model, max_attempts, noise_growth, alpha_jitter)
         value = _total_log_likelihood(model)
         if value > best_value:
@@ -375,9 +440,7 @@ def _fit_once(
             # Cholesky, and nudge alpha away from wherever it stuck.
             constraint = model.likelihood.noise_covar.raw_noise_constraint
             new_floor = float(constraint.lower_bound) * (noise_growth ** (attempt + 1))
-            model.likelihood.noise_covar.register_constraint(
-                "raw_noise", GreaterThan(new_floor)
-            )
+            model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(new_floor))
             model.likelihood.noise = max(new_floor * 2.0, 1e-8)
 
             if kernel is not None:
