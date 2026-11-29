@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import pytest
 import torch
@@ -426,6 +427,83 @@ def test_other_code_cannot_perturb_a_run():
         return xs
 
     assert run(interleave=True) == run(interleave=False)
+
+
+def test_suggestions_do_not_depend_on_the_warning_filters():
+    """BoTorch redraws flat raw samples only if it can record its own
+    BadInitialCandidatesWarning. Without the pin in ``_maximize`` the
+    suggestions of this run under an "ignore" filter differed from iteration 6
+    on, the first acquisition after a validation iteration."""
+
+    def suggestions(action: str) -> list[list[float]]:
+        with warnings.catch_warnings():
+            warnings.simplefilter(action)
+            opt = make_optimizer(validation_every=5)
+            objective = drifting_objective(noise=0.05)
+            xs = []
+            for _ in range(8):
+                x = opt.suggest()
+                xs.append(x)
+                opt.observe(x, objective(x))
+        return xs
+
+    assert suggestions("ignore") == suggestions("default")
+
+
+# -- over-exploitation guard ---------------------------------------------
+
+
+def test_guard_keeps_the_last_candidate_after_a_numerical_failure(monkeypatch):
+    """An inflated signal variance can make a barely positive definite
+    covariance indefinite. The guard must then stop with a warning, keep the
+    candidate of the search at the fitted variance and restore that variance,
+    instead of ending the run."""
+    from linear_operator.utils.errors import NotPSDError
+
+    opt = make_optimizer(validation_every=None, max_exploit_iterations=3)
+    opt.run(drifting_objective(noise=0.05), 4)
+    scale = DynamicBO._scale_kernel(opt._ensure_model())
+    fitted = scale.outputscale.detach().clone()
+
+    real_ei = DynamicBO._argmax_ei
+    found = []
+
+    def ei(self, *args, **kwargs):
+        if found:
+            raise NotPSDError("synthetic failure of the inflated search")
+        found.append(real_ei(self, *args, **kwargs))
+        return found[-1]
+
+    monkeypatch.setattr(DynamicBO, "_argmax_ei", ei)
+    monkeypatch.setattr(DynamicBO, "_exploiting_too_much", lambda *a: True)
+
+    with pytest.warns(RuntimeWarning, match="over-exploitation guard stopped"):
+        x = opt.suggest()
+
+    assert x == found[0]
+    torch.testing.assert_close(scale.outputscale.detach(), fitted)
+    assert opt._pending["predicted_y"] is not None
+
+
+def test_guard_does_not_hide_other_errors(monkeypatch):
+    """Only numerical failures end the guard quietly. A programming error
+    raised in the inflated search must still surface."""
+    opt = make_optimizer(validation_every=None, max_exploit_iterations=3)
+    opt.run(drifting_objective(noise=0.05), 4)
+    real_ei = DynamicBO._argmax_ei
+    calls = []
+
+    def ei(self, *args, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("shape mismatch")
+        return real_ei(self, *args, **kwargs)
+
+    monkeypatch.setattr(DynamicBO, "_argmax_ei", ei)
+    monkeypatch.setattr(DynamicBO, "_exploiting_too_much", lambda *a: True)
+
+    with pytest.raises(RuntimeError, match="shape mismatch"):
+        opt.suggest()
 
 
 # -- predictions --------------------------------------------------------

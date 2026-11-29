@@ -14,6 +14,7 @@ import base64
 import json
 import math
 import os
+import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
@@ -21,6 +22,7 @@ from importlib import metadata
 from pathlib import Path
 
 import torch
+from botorch.exceptions.warnings import BadInitialCandidatesWarning
 from botorch.optim import optimize_acqf
 from torch import Tensor
 
@@ -331,22 +333,33 @@ class DynamicOptimizerBase:
         coordinate is pinned, since we are choosing what to try, not when.
         Context variables are pinned to ``context`` as well, because they are
         measured before the trial.
+
+        BoTorch redraws its raw samples when the acquisition function is flat
+        over them, but it detects that only by recording its own
+        ``BadInitialCandidatesWarning``. Under an ``"ignore"`` filter
+        (``python -W ignore``) nothing is recorded, the first draw is kept,
+        and the suggestion depends on how Python was launched. The filter for
+        that warning is therefore held at Python's default during the search.
+        The search then runs as in an unconfigured Python, and the warning is
+        shown even when the caller ignores warnings.
         """
         fixed = self._fixed_columns(t, context)
         full_bounds = torch.cat(
             [self.bounds, torch.tensor([fixed, fixed], **self._tkwargs)], dim=-1
         )
-        candidate, value = optimize_acqf(
-            acq_function=acq_function,
-            bounds=full_bounds,
-            q=1,
-            num_restarts=self.config.num_restarts,
-            raw_samples=self.config.raw_samples,
-            fixed_features={self.dim + i: v for i, v in enumerate(fixed)},
-            # All restarts in one batch. For q = 1 and study-sized data this
-            # is about twice as fast as smaller batches, with the same optimum.
-            options={"batch_limit": self.config.num_restarts, "maxiter": 200},
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("default", BadInitialCandidatesWarning)
+            candidate, value = optimize_acqf(
+                acq_function=acq_function,
+                bounds=full_bounds,
+                q=1,
+                num_restarts=self.config.num_restarts,
+                raw_samples=self.config.raw_samples,
+                fixed_features={self.dim + i: v for i, v in enumerate(fixed)},
+                # All restarts in one batch. For q = 1 and study-sized data this
+                # is about twice as fast as smaller batches, with the same optimum.
+                options={"batch_limit": self.config.num_restarts, "maxiter": 200},
+            )
         return candidate.squeeze(0)[: self.dim].tolist(), float(value)
 
     # -- closed loop ----------------------------------------------------

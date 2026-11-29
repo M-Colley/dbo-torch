@@ -25,6 +25,7 @@ Basic use::
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -32,12 +33,17 @@ import torch
 from botorch.acquisition import LogExpectedImprovement, PosteriorMean
 from botorch.acquisition.analytic import AnalyticAcquisitionFunction
 from botorch.utils.transforms import t_batch_mode_transform
+from linear_operator.utils.errors import NanError, NotPSDError
 from torch import Tensor
 
 from ._base import DynamicOptimizerBase, _z_score
 from .model import DBOModelConfig, get_alpha, posterior_mean_std
 
 __all__ = ["DBOConfig", "DynamicBO", "Observation"]
+
+# Failures of a Cholesky factorisation or of its inputs. Shape and type errors
+# are also RuntimeErrors and must still surface, so they are not caught.
+_NUMERICAL_ERRORS = (NotPSDError, NanError, torch.linalg.LinAlgError)
 
 
 @dataclass
@@ -97,7 +103,9 @@ class DBOConfig:
     #: more. The source study used 0.1, favouring exploitation. Set to 0 to
     #: disable the check and use plain Expected Improvement. This follows the
     #: stock "plus" behaviour; the patched reference file differs here (see
-    #: the README's notes on the reference implementation).
+    #: the README's notes on the reference implementation). If a repeated
+    #: search fails numerically, the guard stops with a RuntimeWarning and the
+    #: last candidate is kept.
     exploration_ratio: float = 0.1
 
     #: How many times the over-exploitation guard may re-search in one
@@ -271,6 +279,16 @@ class DynamicBO(DynamicOptimizerBase):
                 scale_kernel.outputscale = original * factor
                 _clear_gp_caches(model)
                 x = self._argmax_ei(model, t_acq, incumbent, context)
+        except _NUMERICAL_ERRORS as exc:
+            # The search at the fitted signal variance succeeded above. An
+            # inflated variance can turn a barely positive definite covariance
+            # indefinite, so a failure here ends the guard instead of the run.
+            warnings.warn(
+                f"The over-exploitation guard stopped after a numerical failure "
+                f"({type(exc).__name__}: {exc}). Keeping the last candidate.",
+                RuntimeWarning,
+                stacklevel=4,
+            )
         finally:
             scale_kernel.outputscale = original
             _clear_gp_caches(model)

@@ -257,6 +257,14 @@ Each optimiser owns its random-number generator. A run is a function of its
 global generator, so a DBO arm and a BO arm in one process cannot perturb each
 other, whatever order they run in.
 
+A run does not depend on the warning filters either. BoTorch redraws its raw
+samples when the acquisition function is flat over them, and it detects that
+only by recording its own `BadInitialCandidatesWarning`. Under
+`python -W ignore` it would record nothing and keep the first draw. The
+acquisition search therefore holds the filter for that warning at Python's
+default, and BoTorch's final warning that no useful raw sample was found is
+shown even under `-W ignore`.
+
 `save()` writes the full configuration, library versions, the outstanding
 suggestion and the generator state, atomically. `load()` resumes:
 
@@ -350,16 +358,24 @@ hyperparameter and a GP that discounts its own history.
 
 It does **not** help when the objective is stationary and merely noisy. There,
 `α` fits close to 1 and you have paid for nothing; ordinary BO is the right
-tool. If you are unsure, run both — that is what `as_stationary` is for — and
-look at the fitted `α`.
+tool. If you are unsure, run both arms with `as_stationary` and compare their
+costs. The fitted `α` alone does not decide the question.
 
 A caveat worth stating: `α` is a single global drift rate. If different regions
 of your input space drift at different rates, or the drift is endogenous
 (driven by the exposure the optimiser itself produces, rather than by time),
-this model is misspecified in a way that a fitted `α` will not reveal. It will
-still usually beat a stationary model, but the fit is doing something cruder
-than it appears. If a measured quantity tracks the cause of the drift, pass it
-as a [context variable](#context-variables).
+this model is misspecified in a way that a fitted `α` will not reveal. A
+closed-loop test bed with endogenous drift shows the consequence
+([motion-sickness-benchmark](https://github.com/M-Colley/motion-sickness-benchmark),
+simulated passengers whose sickness accumulates over 20 to 40 trials, 48
+passengers in each of five scenarios). On the cost level DBO fitted median `α`
+values of 0.92 to 0.96 and still cost 0.04 to 0.08 rating points more per trial
+than stationary BO in all five scenarios (95 % bootstrap intervals exclude
+zero). On the change in cost it fitted `α` close to 1 and did no better than
+stationary BO. A fitted `α` below 1 is therefore no evidence that DBO helps. If
+a measured quantity tracks the cause of the drift, pass it as a
+[context variable](#context-variables). In the same test bed the context did not
+lower the cost either.
 
 ---
 
