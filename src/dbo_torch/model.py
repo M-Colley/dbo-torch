@@ -410,9 +410,10 @@ def fit_model(
     starting ``alpha``, mirroring the reference implementation's recovery loop.
 
     Returns the model with fitted hyperparameters. If every attempt fails, the
-    model is returned at its starting hyperparameters, with the final
-    attempt's raised noise floor, and a warning is issued rather than raising,
-    so a running study is never halted by a single bad iteration.
+    model is returned at its starting hyperparameters (the most likely ones of
+    several starts), with the final attempt's raised noise floor, and a warning
+    is issued rather than raising, so a running study is never halted by a
+    single bad iteration.
     """
     starts = [float(f) for f in lengthscale_starts]
     if not starts or not all(f > 0 for f in starts):
@@ -475,6 +476,14 @@ def _fit_once(
                 decay = 1.0 - float(kernel.alpha.detach().reshape(-1)[0])
                 decay = min(max(decay, 1e-6) * (alpha_jitter ** (attempt + 1)), 0.5)
                 kernel.alpha = 1.0 - decay
+
+    # The last attempt left its own starting point in the model: a noise near
+    # the floor and a perturbed alpha. Keep only the raised floor.
+    floor = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
+    model.load_state_dict(state_before)
+    noise = float(model.likelihood.noise.detach())
+    model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(floor))
+    model.likelihood.noise = max(noise, floor * 2.0)
 
     warnings.warn(
         f"GP fitting did not converge after {max_attempts} attempts; "

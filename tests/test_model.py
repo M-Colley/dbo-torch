@@ -215,10 +215,20 @@ def test_fit_model_warns_and_returns_when_every_attempt_fails(monkeypatch):
         raise NotPSDError("always")
 
     monkeypatch.setattr(model_module, "fit_gpytorch_mll", always_fails)
+    lengthscale = model.covar_module.kernels[0].base_kernel.lengthscale.detach().clone()
+    noise = model.likelihood.noise.detach().clone()
+    floor = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
     with pytest.warns(RuntimeWarning, match="did not converge"):
         model = fit_model(model, max_attempts=3)
 
-    assert 0.0 < get_alpha(model) <= 1.0
+    # Back at the start, not at the last retry's noise and alpha.
+    assert get_alpha(model) == pytest.approx(DBOModelConfig().initial_alpha)
+    torch.testing.assert_close(model.likelihood.noise.detach(), noise)
+    torch.testing.assert_close(
+        model.covar_module.kernels[0].base_kernel.lengthscale.detach(), lengthscale
+    )
+    raised = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
+    assert raised == pytest.approx(8 * floor)
 
 
 def test_get_alpha_finds_kernel_in_foreign_model():
