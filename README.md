@@ -52,7 +52,10 @@ print(f"fitted drift rate: alpha = {opt.alpha:.4f}")
 ```
 
 `DynamicBO` **minimises** cost. Time is measured in iterations: the first
-observation sits at `t = 1`, the second at `t = 2`, and so on.
+observation sits at `t = 1`, the second at `t = 2`, and so on. For trials that
+are not evenly spaced, pass a time stamp in a unit of your choice with
+`opt.observe(x, cost, time=...)`. `α` is then the decay per unit. An
+observation without a time stamp is placed one unit after the latest one.
 
 ### The stationary baseline
 

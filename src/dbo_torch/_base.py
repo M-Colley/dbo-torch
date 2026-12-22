@@ -284,7 +284,7 @@ class DynamicOptimizerBase:
         context: list[float] | None = None,
     ):
         iteration = self.next_iteration
-        time = float(iteration) if time is None else float(time)
+        time = self._evaluation_time() if time is None else float(time)
         if not math.isfinite(time):
             raise ValueError(f"Time must be finite, got {time}")
 

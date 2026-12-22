@@ -394,6 +394,18 @@ def test_acquisition_time_offset_reaches_the_acquisition_search(monkeypatch):
     assert times == pytest.approx([4.0, 5.0, 6.0])
 
 
+def test_a_missing_time_stamp_continues_the_callers_clock():
+    """Without a time stamp a trial sits where the optimiser expected it, one
+    unit after the latest one. The iteration number would put it in the past
+    of a run that keeps its own clock."""
+    opt = make_optimizer()
+    for x, time in ((5.0, 0.0), (7.0, 7.5), (3.0, 9.75)):
+        opt.observe([x], abs(x - 4.0), time=time)
+    expected = opt._evaluation_time()
+
+    assert opt.observe([4.0], 0.0).time == expected == 10.75
+
+
 def test_an_observation_entered_late_does_not_turn_the_clock_back():
     """Observations can be recorded out of order, for example when a rating is
     entered after the next trial. The current time is the latest time stamp."""
