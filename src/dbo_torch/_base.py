@@ -298,7 +298,7 @@ class DynamicOptimizerBase:
 
         pending = self._claim_pending(x, context)
         if is_validation is None:
-            is_validation = bool(pending.get("is_validation", False))
+            is_validation = pending.get("is_validation", False)
         if "predicted_y" in pending and time != self._evaluation_time():
             # The model does not hold this observation yet, so this is still a
             # prediction made without knowledge of the measurement.
@@ -312,7 +312,7 @@ class DynamicOptimizerBase:
             x=x,
             y=y,
             time=time,
-            is_validation=is_validation,
+            is_validation=bool(is_validation),
             predicted_y=pending.get("predicted_y"),
             predicted_sd=pending.get("predicted_sd"),
             context=context,

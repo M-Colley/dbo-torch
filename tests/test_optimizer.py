@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -797,6 +798,14 @@ def test_resumed_run_continues_exactly(tmp_path):
         a.observe(xa, _deterministic_cost(xa, a.next_iteration))
         b.observe(xb, _deterministic_cost(xb, b.next_iteration))
     assert b.alpha == pytest.approx(a.alpha)
+
+
+def test_a_history_replayed_from_numpy_can_be_saved(tmp_path):
+    """Values read from a table are numpy scalars, which json refuses."""
+    opt = make_optimizer()
+    flag = np.array([True])[0]
+    opt.observe(np.array([5.0]), np.float64(1.0), is_validation=flag, time=np.float64(2.0))
+    assert DynamicBO.load(opt.save(tmp_path / "run.json")).history() == opt.history()
 
 
 def test_save_records_the_full_configuration_and_versions(tmp_path):
