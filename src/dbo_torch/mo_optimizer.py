@@ -483,7 +483,7 @@ class DynamicMOBO(DynamicOptimizerBase):
         _, Y = self._train_data()
         scores = Y
         if at_current_time:
-            with self._isolated_rng():
+            with self._isolated_rng(advance=False):
                 model = self._ensure_models()
             if model is not None:
                 probe = self._visited_at(self._acquisition_time(), context=context)

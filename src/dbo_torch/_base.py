@@ -194,7 +194,7 @@ class DynamicOptimizerBase:
     # -- randomness -----------------------------------------------------
 
     @contextmanager
-    def _isolated_rng(self) -> Iterator[None]:
+    def _isolated_rng(self, advance: bool = True) -> Iterator[None]:
         """Run a block on torch's global RNG, seeded from this optimiser alone.
 
         BoTorch draws raw samples and restart points from the global generator.
@@ -202,8 +202,15 @@ class DynamicOptimizerBase:
         seed and history only, and leaves the global state exactly as it was —
         so two optimisers in one process (a DBO arm and a BO arm, say) cannot
         perturb each other, whatever order they run in.
+
+        ``advance=False`` is for reports. It leaves this optimiser's own
+        generator where it was, so a report does not change the suggestions
+        that follow it.
         """
+        state = self._generator.get_state()
         seed = int(torch.randint(0, 2**62, (1,), generator=self._generator))
+        if not advance:
+            self._generator.set_state(state)
         device = torch.device(self.config.device)
         cuda_index = None
         if device.type == "cuda":

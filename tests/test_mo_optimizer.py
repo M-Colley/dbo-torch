@@ -225,6 +225,25 @@ def test_hypervolume_trace_is_non_decreasing_and_positive(drift_run):
     assert trace[-1] > 0
 
 
+def test_a_front_report_does_not_change_the_suggestions():
+    """A run is a function of its seed and its observations. Looking at the
+    current-time front between two suggestions must not steer it."""
+
+    def run(report: bool) -> list[list[float]]:
+        opt = make_optimizer()
+        objective = drifting_biobjective(noise=0.05)
+        xs = []
+        for _ in range(6):
+            if report:
+                opt.pareto_front(at_current_time=True)
+            x = opt.suggest()
+            xs.append(x)
+            opt.observe(x, objective(x))
+        return xs
+
+    assert run(report=True) == run(report=False)
+
+
 def test_history_is_json_serialisable(drift_run):
     json.dumps(drift_run.history())
 
