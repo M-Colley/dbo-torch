@@ -138,13 +138,14 @@ class DynamicOptimizerBase:
         return self._current_time() + self.config.acquisition_time_offset
 
     def _evaluation_time(self) -> float:
-        """Time at which the next suggestion will actually be measured.
+        """Time at which the next suggestion is expected to be measured.
 
         Predictions recorded for a suggestion are made here, whatever
         ``acquisition_time_offset`` says about where candidates are scored:
         a prediction is only comparable with the measurement if both refer to
         the same moment. On the default iteration clock this is
-        ``next_iteration``.
+        ``next_iteration``. If the observation then carries another time
+        stamp, :meth:`_record` makes the prediction again for that time.
         """
         return self._current_time() + 1.0
 
@@ -298,6 +299,13 @@ class DynamicOptimizerBase:
         pending = self._claim_pending(x, context)
         if is_validation is None:
             is_validation = bool(pending.get("is_validation", False))
+        if "predicted_y" in pending and time != self._evaluation_time():
+            # The model does not hold this observation yet, so this is still a
+            # prediction made without knowledge of the measurement.
+            with self._isolated_rng(advance=False):
+                pending["predicted_y"], pending["predicted_sd"] = self._predict_at(
+                    self._ensure_model(), pending["x"], time, pending.get("context")
+                )
 
         obs = self._observation_type(
             iteration=iteration,

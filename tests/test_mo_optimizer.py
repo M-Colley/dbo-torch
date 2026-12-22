@@ -359,6 +359,23 @@ def test_prediction_attached_only_to_the_suggested_input():
     assert opt.observe(x, [1.0, 1.0]).predicted_y is not None
 
 
+def test_prediction_refers_to_the_time_stamp_of_the_observation():
+    """See the single-objective test of the same name."""
+    opt = make_optimizer()
+    objective = drifting_biobjective()
+    for i in range(8):
+        x = [float(i % 4) - 1.0]
+        opt.observe(x, objective(x), time=3.0 * i)
+
+    x = opt.suggest()
+    at_next_unit, at_trial = (opt._predict_at(opt._model_list, x, t) for t in (22.0, 60.0))
+    assert at_trial[1][0] > 1.1 * at_next_unit[1][0]
+
+    obs = opt.observe(x, [1.0, 1.0], time=60.0)
+    assert obs.predicted_y == pytest.approx(at_trial[0])
+    assert obs.predicted_sd == pytest.approx(at_trial[1])
+
+
 def test_suggest_leaves_the_global_rng_untouched():
     state = torch.random.get_rng_state()
     opt = make_optimizer(seed_points=None)

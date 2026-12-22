@@ -221,6 +221,9 @@ class DynamicMOBO(DynamicOptimizerBase):
 
         return self._model_list
 
+    #: The name the shared base class uses.
+    _ensure_model = _ensure_models
+
     # -- ask ------------------------------------------------------------
 
     def suggest(self, context: Sequence[float] | None = None) -> list[float]:
@@ -431,6 +434,7 @@ class DynamicMOBO(DynamicOptimizerBase):
         hours or days for trials spread over weeks, not seconds. Without
         ``time`` the trial is placed one unit after the latest time stamp, so
         a run that never passes it counts 1, 2, 3 and so on.
+        The recorded prediction refers to the time stamp of the trial.
 
         ``context`` is the value of each context variable during the trial. It
         is required for an optimiser built with ``context_bounds`` and must be

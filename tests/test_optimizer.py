@@ -577,6 +577,29 @@ def test_prediction_is_made_when_the_point_will_be_measured(offset):
     assert opt.observe(x, 1.0).time == float(opt.num_observations)
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+def test_prediction_refers_to_the_time_stamp_of_the_observation(tmp_path, resumed):
+    """With own time stamps the time of a trial is known only when it is
+    observed. The recorded prediction must refer to that time, also when the
+    run was saved and loaded in between, and must not use the new cost."""
+    opt = make_optimizer(validation_every=None)
+    objective = drifting_objective()
+    for i in range(10):
+        x = [float(2 * (i % 5))]
+        opt.observe(x, objective(x), time=3.0 * i)
+
+    x = opt.suggest()
+    at_next_unit, at_trial = (opt._predict_at(opt._model, x, t) for t in (28.0, 60.0))
+    assert at_trial[1] > 1.1 * at_next_unit[1]  # the longer gap makes the model less sure
+    state = opt._generator.get_state()
+
+    if resumed:
+        opt = DynamicBO.load(opt.save(tmp_path / "run.json"))
+    obs = opt.observe(x, 1.0, time=60.0)
+    assert (obs.predicted_y, obs.predicted_sd) == pytest.approx(at_trial, rel=1e-6)
+    assert torch.equal(opt._generator.get_state(), state)
+
+
 def test_optimiser_normalises_against_its_domain():
     opt = make_optimizer()
     opt.run(drifting_objective(), 4)

@@ -456,6 +456,7 @@ class DynamicBO(DynamicOptimizerBase):
         hours or days for trials spread over weeks, not seconds. Without
         ``time`` the trial is placed one unit after the latest time stamp, so
         a run that never passes it counts 1, 2, 3 and so on.
+        The recorded prediction refers to the time stamp of the trial.
 
         ``context`` is the value of each context variable during the trial. It
         is required for an optimiser built with ``context_bounds`` and must be
