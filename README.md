@@ -123,7 +123,7 @@ hyperparameters, and the kernel family of `model.spatial_kernel`. Each context
 length scale is bounded below at 2.5 % of the variable's range, the floor
 BoTorch applies to its default kernels. A context with few distinct values,
 such as a rating on an integer scale, can otherwise be fitted with a length
-scale near zero, where the covariance matrix stops being positive definite.
+scale near zero, which relates no two distinct values of it.
 
 The acquisition search covers the control parameters. Context and time are
 held at their current values, and expected improvement is measured against the

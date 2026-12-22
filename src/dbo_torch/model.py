@@ -45,9 +45,7 @@ _REFERENCE_MIN_NOISE_SD = 1e-6
 # range. BoTorch puts the same floor on the lengthscales of its default
 # kernels. A context that takes few distinct values (a rating on an integer
 # scale, say) can otherwise be fitted with a lengthscale near zero. Such a fit
-# relates no two distinct context values, and the inputs divided by it are so
-# large that their squared distances lose all precision, at which point the
-# covariance matrix stops being positive definite.
+# relates no two distinct context values.
 _CONTEXT_LENGTHSCALE_FLOOR = 2.5e-2
 
 
@@ -147,12 +145,42 @@ class _DBOSingleTaskGP(SingleTaskGP):
         super().__init__(*args, **kwargs)
 
 
+class _DirectDistance:
+    """Kernel mixin that takes distances from coordinate differences.
+
+    gpytorch expands ``|a - b|^2`` into ``|a|^2 + |b|^2 - 2ab``. That is fast
+    for many points, but the result is a difference of large numbers when the
+    lengthscale is small against the domain. Maximum likelihood without priors
+    often puts a lengthscale near zero when a design variable takes only a few
+    values. The same design as training input and as candidate then has a
+    distance far from zero, the posterior is wrong, and the joint covariance
+    is not positive definite, which stops the search.
+    """
+
+    def covar_dist(self, x1, x2, diag=False, square_dist=False, **params):
+        if diag or params.get("last_dim_is_batch"):
+            return super().covar_dist(x1, x2, diag=diag, square_dist=square_dist, **params)
+        distance = torch.cdist(x1, x2, compute_mode="donot_use_mm_for_euclid_dist")
+        # Both families are zero long before this limit. It keeps an overflow
+        # to infinity out of the gradient.
+        distance = distance.clamp_max(1e6)
+        return distance.square() if square_dist else distance
+
+
+class _RBFKernel(_DirectDistance, RBFKernel):
+    pass
+
+
+class _MaternKernel(_DirectDistance, MaternKernel):
+    pass
+
+
 def _ard_kernel(name: str, dims: list[int], **kwargs):
     """A kernel of family ``name`` with one lengthscale per column in ``dims``."""
     if name == "rbf":
-        return RBFKernel(ard_num_dims=len(dims), active_dims=dims, **kwargs)
+        return _RBFKernel(ard_num_dims=len(dims), active_dims=dims, **kwargs)
     if name == "matern52":
-        return MaternKernel(nu=2.5, ard_num_dims=len(dims), active_dims=dims, **kwargs)
+        return _MaternKernel(nu=2.5, ard_num_dims=len(dims), active_dims=dims, **kwargs)
     raise ValueError(f"spatial_kernel must be 'rbf' or 'matern52', got {name!r}")
 
 

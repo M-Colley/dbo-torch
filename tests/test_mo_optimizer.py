@@ -422,6 +422,31 @@ def test_acquisition_baseline_has_no_duplicate_inputs(monkeypatch):
     assert torch.unique(last, dim=0).size(0) == last.size(0)
 
 
+def test_suggestion_survives_designs_on_a_few_levels():
+    """Two objectives are fitted with a lengthscale near 1e-8 here. With
+    distances from gpytorch's expansion the search raised an
+    OptimizationGradientError."""
+    opt = DynamicMOBO(
+        bounds=[(0.0, 1.0), (0.0, 1.0)],
+        ref_point=[10.0, 10.0, 10.0],
+        config=fast_config(seed=190, seed_points=[]),
+    )
+    trials = [
+        ([0.1, 0.3], [4, 8, 2]),
+        ([0.1, 0.7], [3, 8, 3]),
+        ([0.3, 0.1], [3, 6, 2]),
+        ([0.7, 0.7], [5, 5, 4]),
+        ([0.3, 0.3], [3, 7, 3]),
+        ([0.7, 0.1], [4, 5, 4]),
+    ]
+    for x, y in trials:
+        opt.observe(x, y)
+
+    x = opt.suggest()
+    assert len(x) == 2
+    assert all(0.0 <= v <= 1.0 for v in x)
+
+
 def test_validation_scores_by_upper_bound_and_half_means_posterior_mean():
     """validation_confidence = 0.5 gives a zero multiplier, so the chosen point
     is the best hypervolume contributor by posterior mean alone."""

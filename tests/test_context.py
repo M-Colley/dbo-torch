@@ -378,9 +378,7 @@ def test_context_lengthscales_are_bounded_below():
 
 def test_fit_keeps_an_integer_valued_context_above_the_floor():
     """Without the floor this fit puts the rating lengthscale below 2.5 % of
-    the scale, and on some journeys near zero. At that point the scaled inputs
-    are so large that their squared distances lose all precision, the
-    covariance turns indefinite, and the next suggestion fails."""
+    the scale, and on some journeys near zero."""
     X = torch.tensor([[x, r, a, float(i + 1)] for i, (x, r, a, _) in enumerate(JOURNEY)])
     Y = torch.tensor([[y] for *_, y in JOURNEY])
     model = fit_model(
