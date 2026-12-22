@@ -394,6 +394,17 @@ def test_acquisition_time_offset_reaches_the_acquisition_search(monkeypatch):
     assert times == pytest.approx([4.0, 5.0, 6.0])
 
 
+def test_an_observation_entered_late_does_not_turn_the_clock_back():
+    """Observations can be recorded out of order, for example when a rating is
+    entered after the next trial. The current time is the latest time stamp."""
+    opt = make_optimizer(acquisition_time_offset=0.5)
+    for x, time in ((5.0, 1.0), (7.0, 9.0), (3.0, 20.0), (4.0, 11.0)):
+        opt.observe([x], abs(x - 4.0), time=time)
+
+    assert opt._acquisition_time() == 20.5
+    assert opt._evaluation_time() == 21.0
+
+
 def test_continuous_validation_search_stays_in_bounds():
     opt = make_optimizer(validation_visited_only=False)
     opt.run(drifting_objective(noise=0.05), 8)

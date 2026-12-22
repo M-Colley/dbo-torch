@@ -130,7 +130,8 @@ class DynamicOptimizerBase:
         return it % every == 0
 
     def _current_time(self) -> float:
-        return float(self.observations[-1].time) if self.observations else 0.0
+        """The latest time stamp. An observation entered late does not move it back."""
+        return max((float(o.time) for o in self.observations), default=0.0)
 
     def _acquisition_time(self) -> float:
         """Time at which candidates are scored; see ``acquisition_time_offset``."""
