@@ -327,6 +327,9 @@ class DynamicOptimizerBase:
         """A GP for ``(X, Y)``: refitted, or carrying ``previous``'s hyperparameters.
 
         Rebuilding for new data constructs kernels at their starting values.
+        A refit is due when the number of observations is a multiple of
+        ``refit_every``, or has passed one since the previous model, because
+        several observations can arrive between two suggestions.
         On iterations that skip the refit (``refit_every > 1``) the last fitted
         hyperparameters are carried over instead of silently discarded; with
         ``warm_start`` they are also the starting point of each refit.
@@ -334,7 +337,12 @@ class DynamicOptimizerBase:
         their meaning; Standardize statistics are recomputed for the new data,
         so carried signal and noise scales are approximate in the new units.
         """
-        refit = previous is None or self.num_observations % max(1, self.config.refit_every) == 0
+        n, every = self.num_observations, max(1, self.config.refit_every)
+        refit = (
+            previous is None
+            or n % every == 0
+            or n // every > previous.train_targets.size(-1) // every
+        )
         model = build_model(
             X,
             Y,

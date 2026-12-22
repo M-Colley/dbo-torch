@@ -359,6 +359,55 @@ def test_refit_every_preserves_fitted_hyperparameters():
     assert not torch.allclose(carried, default.expand_as(carried))
 
 
+@pytest.mark.parametrize(
+    ("per_suggestion", "refits"),
+    [(1, [3, 4, 6, 8]), (2, [3, 5, 7, 9, 11, 13])],
+)
+def test_refit_every_counts_observations_between_suggestions(monkeypatch, per_suggestion, refits):
+    """With two observations per suggestion the number of observations is odd
+    at every suggestion here. A refit that waits for a multiple of two at the
+    moment of the suggestion would never come."""
+    import dbo_torch._base as base_module
+
+    fitted_at = []
+
+    def spy(model, **kwargs):
+        fitted_at.append(model.train_targets.size(-1))
+        return model
+
+    monkeypatch.setattr(base_module, "fit_model", spy)
+    opt = make_optimizer(refit_every=2, validation_every=None)
+    opt.run(drifting_objective(), 3)
+    for i in range(6):
+        opt.suggest()
+        for j in range(per_suggestion):
+            opt.observe([float(i + j)], 1.0 + i)
+
+    assert fitted_at == refits
+
+
+def test_a_replaced_observation_is_refitted(monkeypatch):
+    """Taking the last observation back and entering another one leaves their
+    number unchanged. The default refit_every=1 must still refit."""
+    import dbo_torch._base as base_module
+
+    fitted_at = []
+
+    def spy(model, **kwargs):
+        fitted_at.append(model.train_targets.size(-1))
+        return model
+
+    monkeypatch.setattr(base_module, "fit_model", spy)
+    opt = make_optimizer()
+    opt.run(drifting_objective(), 3)
+    opt._ensure_model()
+    opt.observations.pop()
+    opt.observe([4.0], 2.0)
+    opt._ensure_model()
+
+    assert fitted_at == [3, 3]
+
+
 # -- configuration ------------------------------------------------------
 
 
