@@ -119,6 +119,10 @@ def test_observe_validates_input():
         opt.observe([1.0], [0.5, 0.5, 0.5])
     with pytest.raises(ValueError, match="finite"):
         opt.observe([1.0], [0.5, float("nan")])
+    with pytest.raises(ValueError, match="finite"):
+        opt.observe([float("nan")], [0.5, 0.5])
+    with pytest.raises(ValueError, match="finite"):
+        opt.observe([1.0], [0.5, 0.5], time=float("inf"))
 
 
 def test_alphas_are_none_before_fitting():

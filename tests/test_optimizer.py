@@ -110,6 +110,32 @@ def test_observe_validates_input():
         opt.observe([1.0], float("nan"))
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_inputs_and_times_are_rejected(bad):
+    """One accepted NaN or infinite value reaches every later fit, so no
+    further suggestion is possible. The rejected call must leave the run and
+    its outstanding suggestion as they were."""
+    opt = make_optimizer()
+    x = opt.suggest()
+    with pytest.raises(ValueError, match="Input values must be finite"):
+        opt.observe([bad], 1.0)
+    with pytest.raises(ValueError, match="Time must be finite"):
+        opt.observe(x, 1.0, time=bad)
+    assert opt.num_observations == 0
+    assert opt._pending["x"] == x
+
+
+def test_non_finite_bounds_and_seed_points_are_rejected():
+    inf, nan = float("inf"), float("nan")
+    for bounds in ([(0.0, inf)], [(-inf, 0.0)], [(0.0, nan)]):
+        with pytest.raises(ValueError, match="bound must"):
+            DynamicBO(bounds=bounds)
+        with pytest.raises(ValueError, match="context bound must"):
+            DynamicBO(bounds=[(0.0, 1.0)], context_bounds=bounds)
+    with pytest.raises(ValueError, match="Seed point values must be finite"):
+        make_optimizer(seed_points=[[5.0], [nan]])
+
+
 def test_alpha_is_none_before_fitting():
     assert make_optimizer().alpha is None
 

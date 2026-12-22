@@ -66,6 +66,8 @@ class DynamicOptimizerBase:
             for p in config.seed_points:
                 if len(p) != self.dim:
                     raise ValueError(f"Each seed point needs {self.dim} values, got {len(p)}: {p}")
+                if not all(map(math.isfinite, p)):
+                    raise ValueError(f"Seed point values must be finite, got {p}")
 
         # A private generator: the optimiser never reseeds or consumes torch's
         # global one. See _isolated_rng.
@@ -80,12 +82,14 @@ class DynamicOptimizerBase:
         self._model_stale = True
 
     def _bounds_tensor(self, bounds: Sequence[tuple[float, float]], what: str) -> Tensor:
-        """Lower and upper limits as a ``(2, k)`` tensor, checked for ``hi > lo``."""
+        """Lower and upper limits as a ``(2, k)`` tensor, finite and with ``hi > lo``."""
         bounds_t = torch.tensor(
             [[lo for lo, _ in bounds], [hi for _, hi in bounds]], **self._tkwargs
         )
         if not torch.all(bounds_t[1] > bounds_t[0]):
             raise ValueError(f"Each {what} must have hi > lo; got {list(bounds)}")
+        if not torch.all(torch.isfinite(bounds_t)):
+            raise ValueError(f"Each {what} must be finite; got {list(bounds)}")
         return bounds_t
 
     # -- state ----------------------------------------------------------
@@ -246,6 +250,8 @@ class DynamicOptimizerBase:
         x = list(map(float, x))
         if len(x) != self.dim:
             raise ValueError(f"Expected {self.dim} input values, got {len(x)}: {x}")
+        if not all(map(math.isfinite, x)):
+            raise ValueError(f"Input values must be finite, got {x}")
         return x
 
     def _check_context(self, context: Sequence[float] | None) -> list[float] | None:
@@ -276,16 +282,20 @@ class DynamicOptimizerBase:
         time: float | None,
         context: list[float] | None = None,
     ):
+        iteration = self.next_iteration
+        time = float(iteration) if time is None else float(time)
+        if not math.isfinite(time):
+            raise ValueError(f"Time must be finite, got {time}")
+
         pending = self._claim_pending(x, context)
         if is_validation is None:
             is_validation = bool(pending.get("is_validation", False))
 
-        iteration = self.next_iteration
         obs = self._observation_type(
             iteration=iteration,
             x=x,
             y=y,
-            time=float(iteration) if time is None else float(time),
+            time=time,
             is_validation=is_validation,
             predicted_y=pending.get("predicted_y"),
             predicted_sd=pending.get("predicted_sd"),
