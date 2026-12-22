@@ -225,6 +225,19 @@ def test_hypervolume_trace_is_non_decreasing_and_positive(drift_run):
     assert trace[-1] > 0
 
 
+def test_front_lists_every_design_with_tied_ratings():
+    """Ratings on an integer scale tie often. Designs with equal ratings do not
+    dominate each other, so all of them belong to the front. A repeated test of
+    one design with the same ratings adds nothing."""
+    opt = make_optimizer()
+    trials = [(0.2, [2, 3]), (0.8, [2, 3]), (0.2, [2, 3]), (0.5, [3, 3]), (0.2, [1, 4])]
+    for x, y in trials:
+        opt.observe([x], y)
+
+    front = [(e["iteration"], e["x"][0], e["y"]) for e in opt.pareto_front()]
+    assert front == [(1, 0.2, [2.0, 3.0]), (2, 0.8, [2.0, 3.0]), (5, 0.2, [1.0, 4.0])]
+
+
 def test_a_front_report_does_not_change_the_suggestions():
     """A run is a function of its seed and its observations. Looking at the
     current-time front between two suggestions must not steer it."""

@@ -472,8 +472,11 @@ class DynamicMOBO(DynamicOptimizerBase):
         *now*.
 
         Returns dicts with keys ``iteration``, ``x`` and ``y``, where ``y``
-        holds measured values or posterior means respectively. Falls back to
-        the raw front when no model has been fitted yet.
+        holds measured values or posterior means respectively. Different
+        designs with equal values are all listed, since none dominates the
+        others. A design that was tested again with equal values is listed
+        once, with its first iteration. Falls back to the raw front when no
+        model has been fitted yet.
 
         An optimiser with context variables needs ``context`` for the
         current-time front: the visited inputs are re-scored for that context.
@@ -493,15 +496,15 @@ class DynamicMOBO(DynamicOptimizerBase):
                 probe = self._visited_at(self._acquisition_time(), context=context)
                 scores = self._posterior_means(model, probe)
 
-        mask = is_non_dominated(-scores)
-        return [
-            {
-                "iteration": self.observations[i].iteration,
-                "x": self.observations[i].x,
-                "y": scores[i].tolist(),
-            }
-            for i in torch.nonzero(mask).reshape(-1).tolist()
-        ]
+        # BoTorch's own deduplication would keep one row per distinct outcome
+        # and drop the other designs that reach it.
+        mask = is_non_dominated(-scores, deduplicate=False)
+        front = {}
+        for i in torch.nonzero(mask).reshape(-1).tolist():
+            obs, y = self.observations[i], scores[i].tolist()
+            entry = {"iteration": obs.iteration, "x": obs.x, "y": y}
+            front.setdefault((tuple(obs.x), tuple(y)), entry)
+        return list(front.values())
 
     def hypervolume_trace(self) -> list[float]:
         """Hypervolume of the OBSERVED front after each iteration.
