@@ -722,6 +722,25 @@ def test_incumbent_is_computed_once_per_suggestion(monkeypatch):
     assert calls == {"incumbent": 1, "ei": 4}
 
 
+def test_raw_samples_are_scored_in_one_batch(monkeypatch):
+    """BoTorch scores raw samples in batches of ``batch_limit`` unless told
+    otherwise, here 16 calls of 2 instead of one call of 32."""
+    import dbo_torch.optimizer as optimizer_module
+
+    sizes = []
+
+    class Spy(optimizer_module.LogExpectedImprovement):
+        def forward(self, X):
+            sizes.append(X.shape[0])
+            return super().forward(X)
+
+    monkeypatch.setattr(optimizer_module, "LogExpectedImprovement", Spy)
+    opt = make_optimizer(validation_every=None, exploration_ratio=0.0)
+    opt.run(drifting_objective(noise=0.05), 4)
+    assert sizes[0] == opt.config.raw_samples
+    assert max(sizes[1:]) <= opt.config.num_restarts
+
+
 # -- warm start ---------------------------------------------------------
 
 

@@ -308,7 +308,9 @@ class DynamicMOBO(DynamicOptimizerBase):
             ),
             prune_baseline=True,
         )
-        x, _ = self._maximize(acqf, t_acq, context)
+        # Memory grows with raw samples times mc_samples times the cells of the
+        # front, and larger batches are no faster here.
+        x, _ = self._maximize(acqf, t_acq, context, raw_batch_limit=self.config.num_restarts)
         return x
 
     def suggest_validation(self, context: Sequence[float] | None = None) -> list[float]:

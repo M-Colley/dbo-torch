@@ -359,7 +359,11 @@ class DynamicOptimizerBase:
     # -- acquisition ----------------------------------------------------
 
     def _maximize(
-        self, acq_function, t: float, context: Sequence[float] | None = None
+        self,
+        acq_function,
+        t: float,
+        context: Sequence[float] | None = None,
+        raw_batch_limit: int | None = None,
     ) -> tuple[list[float], float]:
         """Maximise an acquisition function over the domain at fixed time ``t``.
 
@@ -367,6 +371,10 @@ class DynamicOptimizerBase:
         coordinate is pinned, since we are choosing what to try, not when.
         Context variables are pinned to ``context`` as well, because they are
         measured before the trial.
+
+        The raw samples are scored in one batch, which is faster than several
+        small ones and gives the same scores. ``raw_batch_limit`` caps the
+        batch for an acquisition function that needs much memory per sample.
 
         BoTorch redraws its raw samples when the acquisition function is flat
         over them, but it detects that only by recording its own
@@ -392,7 +400,13 @@ class DynamicOptimizerBase:
                 fixed_features={self.dim + i: v for i, v in enumerate(fixed)},
                 # All restarts in one batch. For q = 1 and study-sized data this
                 # is about twice as fast as smaller batches, with the same optimum.
-                options={"batch_limit": self.config.num_restarts, "maxiter": 200},
+                # Without a limit of their own BoTorch would score the raw samples
+                # in batches of the same size.
+                options={
+                    "batch_limit": self.config.num_restarts,
+                    "init_batch_limit": raw_batch_limit or self.config.raw_samples,
+                    "maxiter": 200,
+                },
             )
         return candidate.squeeze(0)[: self.dim].tolist(), float(value)
 
