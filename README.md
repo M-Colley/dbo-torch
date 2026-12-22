@@ -233,7 +233,7 @@ results most:
 | `model.alpha_parameterization` | `"decay"` | `"decay"` fits `1 − α` in log space, reproducing the reference. `"direct"` fits `α` under an interval constraint and behaves better when drift is fast. |
 | `model.spatial_kernel` | `"rbf"` | Squared exponential with ARD, as the reference DBO kernel uses. `"matern52"` also available. |
 | `refit_every` | `1` | Refit hyperparameters every N iterations; in between, the last fit is carried over. |
-| `warm_start` | `False` | Start each refit from the previous fit instead of from fixed starting values. Steadier and faster, but the reference restarts every fit. |
+| `warm_start` | `False` | Start each refit from the previous fit instead of from fixed starting values. Faster, but a fit that reached a bound (`α` at 0 or 1, no signal variance, a length scale near zero) stays there. The reference restarts every fit. |
 | `model.reference_init` | `False` | Start fitting from the reference's data-dependent values (lengthscale half the domain width, signal and noise SD `std(Y)/√2`). |
 | `model.noise_floor_fraction` | `None` | Noise SD floor as a fraction of `std(Y)` (the reference uses `0.01`), instead of the absolute `noise_lower_bound`. |
 | `model.lengthscale_starts` | `(1.0, 0.5, 0.25)` | Fit from the starting lengthscales scaled by each factor and keep the most likely fit. `(1.0,)` fits once, as the reference does. |
