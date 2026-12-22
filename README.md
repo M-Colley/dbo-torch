@@ -260,6 +260,12 @@ Each optimiser owns its random-number generator. A run is a function of its
 global generator, so a DBO arm and a BO arm in one process cannot perturb each
 other, whatever order they run in.
 
+One global setting still has an effect: torch's default dtype. PyTorch's Sobol
+sampler computes its first point in that dtype and not in the optimiser's own.
+One raw sample then differs by up to `3e-8` of the range, which can move a
+suggestion where the acquisition function is flat. Use the same default dtype in
+all programs whose runs must agree exactly.
+
 A run does not depend on the warning filters either. BoTorch redraws its raw
 samples when the acquisition function is flat over them, and it detects that
 only by recording its own `BadInitialCandidatesWarning`. Under

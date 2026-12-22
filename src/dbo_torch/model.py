@@ -184,6 +184,16 @@ def _ard_kernel(name: str, dims: list[int], **kwargs):
     raise ValueError(f"spatial_kernel must be 'rbf' or 'matern52', got {name!r}")
 
 
+def _greater_than(lower_bound: float | Tensor, like: Tensor) -> GreaterThan:
+    """``GreaterThan(lower_bound)`` with the bound in the dtype of ``like``.
+
+    gpytorch rounds the bound to torch's default dtype, usually float32.
+    """
+    constraint = GreaterThan(lower_bound)
+    constraint.lower_bound = torch.as_tensor(lower_bound, dtype=like.dtype, device=like.device)
+    return constraint
+
+
 def _domain_width(train_X: Tensor, bounds: Tensor | None, n_columns: int) -> Tensor:
     """Width of the first ``n_columns`` input columns: of the domain when
     ``bounds`` is given, of the data otherwise."""
@@ -260,13 +270,15 @@ def build_model(
     if context_dims:
         # The floor is in the units the kernel sees: the unit cube after
         # normalisation, the range of each variable otherwise.
-        floor = torch.full((context_dim,), _CONTEXT_LENGTHSCALE_FLOOR)
+        floor = train_X.new_full((context_dim,), _CONTEXT_LENGTHSCALE_FLOOR)
         if not config.normalize_inputs:
-            width = _domain_width(train_X, bounds, time_dim)[d:].to(floor)
+            width = _domain_width(train_X, bounds, time_dim)[d:]
             floor = floor * torch.where(width > 0, width, torch.ones_like(width))
         # No second ScaleKernel: the product has one signal variance.
         context = _ard_kernel(
-            config.spatial_kernel, context_dims, lengthscale_constraint=GreaterThan(floor)
+            config.spatial_kernel,
+            context_dims,
+            lengthscale_constraint=_greater_than(floor, train_X),
         )
         covar_module = covar_module * context
     if not config.stationary:
@@ -293,7 +305,7 @@ def build_model(
         floor_sd = config.noise_lower_bound
 
     # Noise is a variance, the floor is a standard deviation.
-    likelihood = GaussianLikelihood(noise_constraint=GreaterThan(floor_sd**2))
+    likelihood = GaussianLikelihood(noise_constraint=_greater_than(floor_sd**2, train_X))
 
     input_transform = None
     if config.normalize_inputs:
@@ -326,10 +338,15 @@ def build_model(
         sigma_f = outcome_sd / math.sqrt(2.0)
         if not math.isfinite(sigma_f) or sigma_f == 0.0:
             sigma_f = 1.0
-        scale.outputscale = torch.tensor(sigma_f**2).to(train_X)
-        likelihood.noise = torch.tensor(max(sigma_f**2, 4.0 * floor_sd**2)).to(train_X)
+        scale.outputscale = train_X.new_tensor(sigma_f**2)
+        likelihood.noise = train_X.new_tensor(max(sigma_f**2, 4.0 * floor_sd**2))
 
-    return model.to(train_X)
+    model = model.to(train_X)
+    temporal = _temporal_kernel(model)
+    if temporal is not None:
+        # The kernel took its start value in torch's default dtype.
+        temporal.alpha = config.initial_alpha
+    return model
 
 
 def _temporal_kernel(model) -> TemporalDecayKernel | None:
@@ -469,7 +486,9 @@ def _fit_once(
             # Cholesky, and nudge alpha away from wherever it stuck.
             constraint = model.likelihood.noise_covar.raw_noise_constraint
             new_floor = float(constraint.lower_bound) * (noise_growth ** (attempt + 1))
-            model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(new_floor))
+            model.likelihood.noise_covar.register_constraint(
+                "raw_noise", _greater_than(new_floor, model.train_targets)
+            )
             model.likelihood.noise = max(new_floor * 2.0, 1e-8)
 
             if kernel is not None:
@@ -482,7 +501,9 @@ def _fit_once(
     floor = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
     model.load_state_dict(state_before)
     noise = float(model.likelihood.noise.detach())
-    model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(floor))
+    model.likelihood.noise_covar.register_constraint(
+        "raw_noise", _greater_than(floor, model.train_targets)
+    )
     model.likelihood.noise = max(noise, floor * 2.0)
 
     warnings.warn(

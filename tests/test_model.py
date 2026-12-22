@@ -231,6 +231,23 @@ def test_fit_model_warns_and_returns_when_every_attempt_fails(monkeypatch):
     assert raised == pytest.approx(8 * floor)
 
 
+def test_fit_does_not_depend_on_the_default_dtype():
+    """torch's default dtype is float32 in most programs and float64 in many
+    analysis scripts. gpytorch rounds bounds and start values to it, so alpha
+    started at 0.9900000102 in the former."""
+    X, Y = drifting_data(n=12)
+    X = torch.cat([X[:, :1], X[:, :1].flip(0), X[:, 1:]], dim=-1)
+
+    def states(dtype: torch.dtype) -> list[dict]:
+        torch.set_default_dtype(dtype)
+        model = build_model(X, Y, context_dim=1)
+        start = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        return [start, fit_model(model).state_dict()]
+
+    for single, double in zip(states(torch.float32), states(torch.float64), strict=True):
+        assert [k for k in double if not torch.equal(single[k], double[k])] == []
+
+
 def test_get_alpha_finds_kernel_in_foreign_model():
     """A model not built by build_model but containing a TemporalDecayKernel
     should still report its alpha instead of silently claiming stationarity."""
