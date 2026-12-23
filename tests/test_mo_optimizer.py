@@ -119,6 +119,10 @@ def test_observe_validates_input():
         opt.observe([1.0], [0.5, 0.5, 0.5])
     with pytest.raises(ValueError, match="finite"):
         opt.observe([1.0], [0.5, float("nan")])
+    with pytest.raises(ValueError, match="finite"):
+        opt.observe([float("nan")], [0.5, 0.5])
+    with pytest.raises(ValueError, match="finite"):
+        opt.observe([1.0], [0.5, 0.5], time=float("inf"))
 
 
 def test_alphas_are_none_before_fitting():
@@ -219,6 +223,38 @@ def test_hypervolume_trace_is_non_decreasing_and_positive(drift_run):
     assert len(trace) == N
     assert all(b >= a - 1e-9 for a, b in zip(trace, trace[1:], strict=False))
     assert trace[-1] > 0
+
+
+def test_front_lists_every_design_with_tied_ratings():
+    """Ratings on an integer scale tie often. Designs with equal ratings do not
+    dominate each other, so all of them belong to the front. A repeated test of
+    one design with the same ratings adds nothing."""
+    opt = make_optimizer()
+    trials = [(0.2, [2, 3]), (0.8, [2, 3]), (0.2, [2, 3]), (0.5, [3, 3]), (0.2, [1, 4])]
+    for x, y in trials:
+        opt.observe([x], y)
+
+    front = [(e["iteration"], e["x"][0], e["y"]) for e in opt.pareto_front()]
+    assert front == [(1, 0.2, [2.0, 3.0]), (2, 0.8, [2.0, 3.0]), (5, 0.2, [1.0, 4.0])]
+
+
+def test_a_front_report_does_not_change_the_suggestions():
+    """A run is a function of its seed and its observations. Looking at the
+    current-time front between two suggestions must not steer it."""
+
+    def run(report: bool) -> list[list[float]]:
+        opt = make_optimizer()
+        objective = drifting_biobjective(noise=0.05)
+        xs = []
+        for _ in range(6):
+            if report:
+                opt.pareto_front(at_current_time=True)
+            x = opt.suggest()
+            xs.append(x)
+            opt.observe(x, objective(x))
+        return xs
+
+    assert run(report=True) == run(report=False)
 
 
 def test_history_is_json_serialisable(drift_run):
@@ -336,6 +372,23 @@ def test_prediction_attached_only_to_the_suggested_input():
     assert opt.observe(x, [1.0, 1.0]).predicted_y is not None
 
 
+def test_prediction_refers_to_the_time_stamp_of_the_observation():
+    """See the single-objective test of the same name."""
+    opt = make_optimizer()
+    objective = drifting_biobjective()
+    for i in range(8):
+        x = [float(i % 4) - 1.0]
+        opt.observe(x, objective(x), time=3.0 * i)
+
+    x = opt.suggest()
+    at_next_unit, at_trial = (opt._predict_at(opt._model_list, x, t) for t in (22.0, 60.0))
+    assert at_trial[1][0] > 1.1 * at_next_unit[1][0]
+
+    obs = opt.observe(x, [1.0, 1.0], time=60.0)
+    assert obs.predicted_y == pytest.approx(at_trial[0])
+    assert obs.predicted_sd == pytest.approx(at_trial[1])
+
+
 def test_suggest_leaves_the_global_rng_untouched():
     state = torch.random.get_rng_state()
     opt = make_optimizer(seed_points=None)
@@ -367,6 +420,31 @@ def test_acquisition_baseline_has_no_duplicate_inputs(monkeypatch):
     assert len({tuple(x) for x in duplicated}) < len(duplicated)
     last = baselines[-1]
     assert torch.unique(last, dim=0).size(0) == last.size(0)
+
+
+def test_suggestion_survives_designs_on_a_few_levels():
+    """Two objectives are fitted with a lengthscale near 1e-8 here. With
+    distances from gpytorch's expansion the search raised an
+    OptimizationGradientError."""
+    opt = DynamicMOBO(
+        bounds=[(0.0, 1.0), (0.0, 1.0)],
+        ref_point=[10.0, 10.0, 10.0],
+        config=fast_config(seed=190, seed_points=[]),
+    )
+    trials = [
+        ([0.1, 0.3], [4, 8, 2]),
+        ([0.1, 0.7], [3, 8, 3]),
+        ([0.3, 0.1], [3, 6, 2]),
+        ([0.7, 0.7], [5, 5, 4]),
+        ([0.3, 0.3], [3, 7, 3]),
+        ([0.7, 0.1], [4, 5, 4]),
+    ]
+    for x, y in trials:
+        opt.observe(x, y)
+
+    x = opt.suggest()
+    assert len(x) == 2
+    assert all(0.0 <= v <= 1.0 for v in x)
 
 
 def test_validation_scores_by_upper_bound_and_half_means_posterior_mean():

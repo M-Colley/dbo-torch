@@ -45,9 +45,7 @@ _REFERENCE_MIN_NOISE_SD = 1e-6
 # range. BoTorch puts the same floor on the lengthscales of its default
 # kernels. A context that takes few distinct values (a rating on an integer
 # scale, say) can otherwise be fitted with a lengthscale near zero. Such a fit
-# relates no two distinct context values, and the inputs divided by it are so
-# large that their squared distances lose all precision, at which point the
-# covariance matrix stops being positive definite.
+# relates no two distinct context values.
 _CONTEXT_LENGTHSCALE_FLOOR = 2.5e-2
 
 
@@ -147,13 +145,53 @@ class _DBOSingleTaskGP(SingleTaskGP):
         super().__init__(*args, **kwargs)
 
 
+class _DirectDistance:
+    """Kernel mixin that takes distances from coordinate differences.
+
+    gpytorch expands ``|a - b|^2`` into ``|a|^2 + |b|^2 - 2ab``. That is fast
+    for many points, but the result is a difference of large numbers when the
+    lengthscale is small against the domain. Maximum likelihood without priors
+    often puts a lengthscale near zero when a design variable takes only a few
+    values. The same design as training input and as candidate then has a
+    distance far from zero, the posterior is wrong, and the joint covariance
+    is not positive definite, which stops the search.
+    """
+
+    def covar_dist(self, x1, x2, diag=False, square_dist=False, **params):
+        if diag or params.get("last_dim_is_batch"):
+            return super().covar_dist(x1, x2, diag=diag, square_dist=square_dist, **params)
+        distance = torch.cdist(x1, x2, compute_mode="donot_use_mm_for_euclid_dist")
+        # Both families are zero long before this limit. It keeps an overflow
+        # to infinity out of the gradient.
+        distance = distance.clamp_max(1e6)
+        return distance.square() if square_dist else distance
+
+
+class _RBFKernel(_DirectDistance, RBFKernel):
+    pass
+
+
+class _MaternKernel(_DirectDistance, MaternKernel):
+    pass
+
+
 def _ard_kernel(name: str, dims: list[int], **kwargs):
     """A kernel of family ``name`` with one lengthscale per column in ``dims``."""
     if name == "rbf":
-        return RBFKernel(ard_num_dims=len(dims), active_dims=dims, **kwargs)
+        return _RBFKernel(ard_num_dims=len(dims), active_dims=dims, **kwargs)
     if name == "matern52":
-        return MaternKernel(nu=2.5, ard_num_dims=len(dims), active_dims=dims, **kwargs)
+        return _MaternKernel(nu=2.5, ard_num_dims=len(dims), active_dims=dims, **kwargs)
     raise ValueError(f"spatial_kernel must be 'rbf' or 'matern52', got {name!r}")
+
+
+def _greater_than(lower_bound: float | Tensor, like: Tensor) -> GreaterThan:
+    """``GreaterThan(lower_bound)`` with the bound in the dtype of ``like``.
+
+    gpytorch rounds the bound to torch's default dtype, usually float32.
+    """
+    constraint = GreaterThan(lower_bound)
+    constraint.lower_bound = torch.as_tensor(lower_bound, dtype=like.dtype, device=like.device)
+    return constraint
 
 
 def _domain_width(train_X: Tensor, bounds: Tensor | None, n_columns: int) -> Tensor:
@@ -232,13 +270,15 @@ def build_model(
     if context_dims:
         # The floor is in the units the kernel sees: the unit cube after
         # normalisation, the range of each variable otherwise.
-        floor = torch.full((context_dim,), _CONTEXT_LENGTHSCALE_FLOOR)
+        floor = train_X.new_full((context_dim,), _CONTEXT_LENGTHSCALE_FLOOR)
         if not config.normalize_inputs:
-            width = _domain_width(train_X, bounds, time_dim)[d:].to(floor)
+            width = _domain_width(train_X, bounds, time_dim)[d:]
             floor = floor * torch.where(width > 0, width, torch.ones_like(width))
         # No second ScaleKernel: the product has one signal variance.
         context = _ard_kernel(
-            config.spatial_kernel, context_dims, lengthscale_constraint=GreaterThan(floor)
+            config.spatial_kernel,
+            context_dims,
+            lengthscale_constraint=_greater_than(floor, train_X),
         )
         covar_module = covar_module * context
     if not config.stationary:
@@ -265,7 +305,7 @@ def build_model(
         floor_sd = config.noise_lower_bound
 
     # Noise is a variance, the floor is a standard deviation.
-    likelihood = GaussianLikelihood(noise_constraint=GreaterThan(floor_sd**2))
+    likelihood = GaussianLikelihood(noise_constraint=_greater_than(floor_sd**2, train_X))
 
     input_transform = None
     if config.normalize_inputs:
@@ -298,10 +338,15 @@ def build_model(
         sigma_f = outcome_sd / math.sqrt(2.0)
         if not math.isfinite(sigma_f) or sigma_f == 0.0:
             sigma_f = 1.0
-        scale.outputscale = torch.tensor(sigma_f**2).to(train_X)
-        likelihood.noise = torch.tensor(max(sigma_f**2, 4.0 * floor_sd**2)).to(train_X)
+        scale.outputscale = train_X.new_tensor(sigma_f**2)
+        likelihood.noise = train_X.new_tensor(max(sigma_f**2, 4.0 * floor_sd**2))
 
-    return model.to(train_X)
+    model = model.to(train_X)
+    temporal = _temporal_kernel(model)
+    if temporal is not None:
+        # The kernel took its start value in torch's default dtype.
+        temporal.alpha = config.initial_alpha
+    return model
 
 
 def _temporal_kernel(model) -> TemporalDecayKernel | None:
@@ -382,9 +427,10 @@ def fit_model(
     starting ``alpha``, mirroring the reference implementation's recovery loop.
 
     Returns the model with fitted hyperparameters. If every attempt fails, the
-    model is returned at its starting hyperparameters, with the final
-    attempt's raised noise floor, and a warning is issued rather than raising,
-    so a running study is never halted by a single bad iteration.
+    model is returned at its starting hyperparameters (the most likely ones of
+    several starts), with the final attempt's raised noise floor, and a warning
+    is issued rather than raising, so a running study is never halted by a
+    single bad iteration.
     """
     starts = [float(f) for f in lengthscale_starts]
     if not starts or not all(f > 0 for f in starts):
@@ -440,13 +486,25 @@ def _fit_once(
             # Cholesky, and nudge alpha away from wherever it stuck.
             constraint = model.likelihood.noise_covar.raw_noise_constraint
             new_floor = float(constraint.lower_bound) * (noise_growth ** (attempt + 1))
-            model.likelihood.noise_covar.register_constraint("raw_noise", GreaterThan(new_floor))
+            model.likelihood.noise_covar.register_constraint(
+                "raw_noise", _greater_than(new_floor, model.train_targets)
+            )
             model.likelihood.noise = max(new_floor * 2.0, 1e-8)
 
             if kernel is not None:
                 decay = 1.0 - float(kernel.alpha.detach().reshape(-1)[0])
                 decay = min(max(decay, 1e-6) * (alpha_jitter ** (attempt + 1)), 0.5)
                 kernel.alpha = 1.0 - decay
+
+    # The last attempt left its own starting point in the model: a noise near
+    # the floor and a perturbed alpha. Keep only the raised floor.
+    floor = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
+    model.load_state_dict(state_before)
+    noise = float(model.likelihood.noise.detach())
+    model.likelihood.noise_covar.register_constraint(
+        "raw_noise", _greater_than(floor, model.train_targets)
+    )
+    model.likelihood.noise = max(noise, floor * 2.0)
 
     warnings.warn(
         f"GP fitting did not converge after {max_attempts} attempts; "

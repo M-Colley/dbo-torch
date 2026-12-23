@@ -215,10 +215,37 @@ def test_fit_model_warns_and_returns_when_every_attempt_fails(monkeypatch):
         raise NotPSDError("always")
 
     monkeypatch.setattr(model_module, "fit_gpytorch_mll", always_fails)
+    lengthscale = model.covar_module.kernels[0].base_kernel.lengthscale.detach().clone()
+    noise = model.likelihood.noise.detach().clone()
+    floor = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
     with pytest.warns(RuntimeWarning, match="did not converge"):
         model = fit_model(model, max_attempts=3)
 
-    assert 0.0 < get_alpha(model) <= 1.0
+    # Back at the start, not at the last retry's noise and alpha.
+    assert get_alpha(model) == pytest.approx(DBOModelConfig().initial_alpha)
+    torch.testing.assert_close(model.likelihood.noise.detach(), noise)
+    torch.testing.assert_close(
+        model.covar_module.kernels[0].base_kernel.lengthscale.detach(), lengthscale
+    )
+    raised = float(model.likelihood.noise_covar.raw_noise_constraint.lower_bound)
+    assert raised == pytest.approx(8 * floor)
+
+
+def test_fit_does_not_depend_on_the_default_dtype():
+    """torch's default dtype is float32 in most programs and float64 in many
+    analysis scripts. gpytorch rounds bounds and start values to it, so alpha
+    started at 0.9900000102 in the former."""
+    X, Y = drifting_data(n=12)
+    X = torch.cat([X[:, :1], X[:, :1].flip(0), X[:, 1:]], dim=-1)
+
+    def states(dtype: torch.dtype) -> list[dict]:
+        torch.set_default_dtype(dtype)
+        model = build_model(X, Y, context_dim=1)
+        start = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        return [start, fit_model(model).state_dict()]
+
+    for single, double in zip(states(torch.float32), states(torch.float64), strict=True):
+        assert [k for k in double if not torch.equal(single[k], double[k])] == []
 
 
 def test_get_alpha_finds_kernel_in_foreign_model():
@@ -331,6 +358,41 @@ def test_multistart_keeps_the_best_fit():
     ]
     best = fit_model(build_model(X, Y, bounds=bounds), lengthscale_starts=(1.0, 0.25))
     assert _total_log_likelihood(best) >= max(singles) - 1e-6
+
+
+@pytest.mark.parametrize("kernel", ["rbf", "matern52"])
+@pytest.mark.parametrize("lengthscale", [0.3, 1e-8, 1e-12, 1e-200])
+def test_posterior_is_exact_for_any_control_lengthscale(kernel, lengthscale):
+    """The control lengthscales have no lower bound, and designs tested at a
+    few levels are often fitted with one near zero. gpytorch's expansion of
+    the squared distance then loses all digits: with a lengthscale of 1e-12
+    the mean was off by several units."""
+    levels = torch.tensor([0.1, 0.3, 0.7])
+    designs = torch.stack([levels[[0, 1, 2, 1, 0, 2, 2, 1]], levels[[1, 1, 0, 1, 2, 2, 0, 0]]], -1)
+    X = torch.cat([designs, torch.arange(1.0, 9.0).unsqueeze(-1)], dim=-1)
+    Y = torch.tensor([[4.0], [3.0], [7.0], [2.0], [5.0], [8.0], [6.0], [3.0]])
+    config = DBOModelConfig(spatial_kernel=kernel, standardize_outcome=False)
+    model = build_model(X, Y, config, bounds=torch.tensor([[0.0, 0.0], [1.0, 1.0]]))
+    scale, temporal = model.covar_module.kernels
+    scale.outputscale, scale.base_kernel.lengthscale = 2.0, torch.tensor([lengthscale, 0.4])
+    temporal.alpha, model.likelihood.noise = 0.9, 0.1
+
+    def covariance(a, b):
+        lag = (a[:, None] - b[None, :]).abs()
+        # Both families are exactly zero beyond the limit.
+        r = torch.hypot(lag[..., 0] / lengthscale, lag[..., 1] / 0.4).clamp_max(1e3)
+        s = 5**0.5 * r
+        spatial = {"rbf": (-(r**2) / 2).exp(), "matern52": (1 + s + s**2 / 3) * (-s).exp()}
+        return 2.0 * spatial[kernel] * 0.9 ** lag[..., 2]
+
+    points = torch.cat([designs[:6], torch.full((6, 1), 9.0)], dim=-1)
+    weights = torch.linalg.solve(covariance(X, X) + 0.1 * torch.eye(8), covariance(X, points))
+    mean = (weights.T @ Y).reshape(-1)
+    sd = (2.0 - (weights * covariance(X, points)).sum(dim=0)).sqrt()
+
+    got_mean, got_sd = posterior_mean_std(model, points)
+    torch.testing.assert_close(got_mean, mean, rtol=0, atol=1e-10)
+    torch.testing.assert_close(got_sd, sd, rtol=0, atol=1e-10)
 
 
 def test_lengthscale_starts_must_be_positive_factors():

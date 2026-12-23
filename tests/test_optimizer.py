@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -108,6 +109,32 @@ def test_observe_validates_input():
         opt.observe([1.0, 2.0], 0.5)
     with pytest.raises(ValueError, match="finite"):
         opt.observe([1.0], float("nan"))
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_inputs_and_times_are_rejected(bad):
+    """One accepted NaN or infinite value reaches every later fit, so no
+    further suggestion is possible. The rejected call must leave the run and
+    its outstanding suggestion as they were."""
+    opt = make_optimizer()
+    x = opt.suggest()
+    with pytest.raises(ValueError, match="Input values must be finite"):
+        opt.observe([bad], 1.0)
+    with pytest.raises(ValueError, match="Time must be finite"):
+        opt.observe(x, 1.0, time=bad)
+    assert opt.num_observations == 0
+    assert opt._pending["x"] == x
+
+
+def test_non_finite_bounds_and_seed_points_are_rejected():
+    inf, nan = float("inf"), float("nan")
+    for bounds in ([(0.0, inf)], [(-inf, 0.0)], [(0.0, nan)]):
+        with pytest.raises(ValueError, match="bound must"):
+            DynamicBO(bounds=bounds)
+        with pytest.raises(ValueError, match="context bound must"):
+            DynamicBO(bounds=[(0.0, 1.0)], context_bounds=bounds)
+    with pytest.raises(ValueError, match="Seed point values must be finite"):
+        make_optimizer(seed_points=[[5.0], [nan]])
 
 
 def test_alpha_is_none_before_fitting():
@@ -333,6 +360,55 @@ def test_refit_every_preserves_fitted_hyperparameters():
     assert not torch.allclose(carried, default.expand_as(carried))
 
 
+@pytest.mark.parametrize(
+    ("per_suggestion", "refits"),
+    [(1, [3, 4, 6, 8]), (2, [3, 5, 7, 9, 11, 13])],
+)
+def test_refit_every_counts_observations_between_suggestions(monkeypatch, per_suggestion, refits):
+    """With two observations per suggestion the number of observations is odd
+    at every suggestion here. A refit that waits for a multiple of two at the
+    moment of the suggestion would never come."""
+    import dbo_torch._base as base_module
+
+    fitted_at = []
+
+    def spy(model, **kwargs):
+        fitted_at.append(model.train_targets.size(-1))
+        return model
+
+    monkeypatch.setattr(base_module, "fit_model", spy)
+    opt = make_optimizer(refit_every=2, validation_every=None)
+    opt.run(drifting_objective(), 3)
+    for i in range(6):
+        opt.suggest()
+        for j in range(per_suggestion):
+            opt.observe([float(i + j)], 1.0 + i)
+
+    assert fitted_at == refits
+
+
+def test_a_replaced_observation_is_refitted(monkeypatch):
+    """Taking the last observation back and entering another one leaves their
+    number unchanged. The default refit_every=1 must still refit."""
+    import dbo_torch._base as base_module
+
+    fitted_at = []
+
+    def spy(model, **kwargs):
+        fitted_at.append(model.train_targets.size(-1))
+        return model
+
+    monkeypatch.setattr(base_module, "fit_model", spy)
+    opt = make_optimizer()
+    opt.run(drifting_objective(), 3)
+    opt._ensure_model()
+    opt.observations.pop()
+    opt.observe([4.0], 2.0)
+    opt._ensure_model()
+
+    assert fitted_at == [3, 3]
+
+
 # -- configuration ------------------------------------------------------
 
 
@@ -366,6 +442,29 @@ def test_acquisition_time_offset_reaches_the_acquisition_search(monkeypatch):
     # distinct values.
     times = sorted({p[opt.dim] for p in pinned})
     assert times == pytest.approx([4.0, 5.0, 6.0])
+
+
+def test_a_missing_time_stamp_continues_the_callers_clock():
+    """Without a time stamp a trial sits where the optimiser expected it, one
+    unit after the latest one. The iteration number would put it in the past
+    of a run that keeps its own clock."""
+    opt = make_optimizer()
+    for x, time in ((5.0, 0.0), (7.0, 7.5), (3.0, 9.75)):
+        opt.observe([x], abs(x - 4.0), time=time)
+    expected = opt._evaluation_time()
+
+    assert opt.observe([4.0], 0.0).time == expected == 10.75
+
+
+def test_an_observation_entered_late_does_not_turn_the_clock_back():
+    """Observations can be recorded out of order, for example when a rating is
+    entered after the next trial. The current time is the latest time stamp."""
+    opt = make_optimizer(acquisition_time_offset=0.5)
+    for x, time in ((5.0, 1.0), (7.0, 9.0), (3.0, 20.0), (4.0, 11.0)):
+        opt.observe([x], abs(x - 4.0), time=time)
+
+    assert opt._acquisition_time() == 20.5
+    assert opt._evaluation_time() == 21.0
 
 
 def test_continuous_validation_search_stays_in_bounds():
@@ -528,6 +627,29 @@ def test_prediction_is_made_when_the_point_will_be_measured(offset):
     assert opt.observe(x, 1.0).time == float(opt.num_observations)
 
 
+@pytest.mark.parametrize("resumed", [False, True])
+def test_prediction_refers_to_the_time_stamp_of_the_observation(tmp_path, resumed):
+    """With own time stamps the time of a trial is known only when it is
+    observed. The recorded prediction must refer to that time, also when the
+    run was saved and loaded in between, and must not use the new cost."""
+    opt = make_optimizer(validation_every=None)
+    objective = drifting_objective()
+    for i in range(10):
+        x = [float(2 * (i % 5))]
+        opt.observe(x, objective(x), time=3.0 * i)
+
+    x = opt.suggest()
+    at_next_unit, at_trial = (opt._predict_at(opt._model, x, t) for t in (28.0, 60.0))
+    assert at_trial[1] > 1.1 * at_next_unit[1]  # the longer gap makes the model less sure
+    state = opt._generator.get_state()
+
+    if resumed:
+        opt = DynamicBO.load(opt.save(tmp_path / "run.json"))
+    obs = opt.observe(x, 1.0, time=60.0)
+    assert (obs.predicted_y, obs.predicted_sd) == pytest.approx(at_trial, rel=1e-6)
+    assert torch.equal(opt._generator.get_state(), state)
+
+
 def test_optimiser_normalises_against_its_domain():
     opt = make_optimizer()
     opt.run(drifting_objective(), 4)
@@ -601,6 +723,25 @@ def test_incumbent_is_computed_once_per_suggestion(monkeypatch):
     assert calls == {"incumbent": 1, "ei": 4}
 
 
+def test_raw_samples_are_scored_in_one_batch(monkeypatch):
+    """BoTorch scores raw samples in batches of ``batch_limit`` unless told
+    otherwise, here 16 calls of 2 instead of one call of 32."""
+    import dbo_torch.optimizer as optimizer_module
+
+    sizes = []
+
+    class Spy(optimizer_module.LogExpectedImprovement):
+        def forward(self, X):
+            sizes.append(X.shape[0])
+            return super().forward(X)
+
+    monkeypatch.setattr(optimizer_module, "LogExpectedImprovement", Spy)
+    opt = make_optimizer(validation_every=None, exploration_ratio=0.0)
+    opt.run(drifting_objective(noise=0.05), 4)
+    assert sizes[0] == opt.config.raw_samples
+    assert max(sizes[1:]) <= opt.config.num_restarts
+
+
 # -- warm start ---------------------------------------------------------
 
 
@@ -657,6 +798,14 @@ def test_resumed_run_continues_exactly(tmp_path):
         a.observe(xa, _deterministic_cost(xa, a.next_iteration))
         b.observe(xb, _deterministic_cost(xb, b.next_iteration))
     assert b.alpha == pytest.approx(a.alpha)
+
+
+def test_a_history_replayed_from_numpy_can_be_saved(tmp_path):
+    """Values read from a table are numpy scalars, which json refuses."""
+    opt = make_optimizer()
+    flag = np.array([True])[0]
+    opt.observe(np.array([5.0]), np.float64(1.0), is_validation=flag, time=np.float64(2.0))
+    assert DynamicBO.load(opt.save(tmp_path / "run.json")).history() == opt.history()
 
 
 def test_save_records_the_full_configuration_and_versions(tmp_path):

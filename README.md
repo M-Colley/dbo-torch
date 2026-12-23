@@ -52,7 +52,10 @@ print(f"fitted drift rate: alpha = {opt.alpha:.4f}")
 ```
 
 `DynamicBO` **minimises** cost. Time is measured in iterations: the first
-observation sits at `t = 1`, the second at `t = 2`, and so on.
+observation sits at `t = 1`, the second at `t = 2`, and so on. For trials that
+are not evenly spaced, pass a time stamp in a unit of your choice with
+`opt.observe(x, cost, time=...)`. `α` is then the decay per unit. An
+observation without a time stamp is placed one unit after the latest one.
 
 ### The stationary baseline
 
@@ -120,7 +123,7 @@ hyperparameters, and the kernel family of `model.spatial_kernel`. Each context
 length scale is bounded below at 2.5 % of the variable's range, the floor
 BoTorch applies to its default kernels. A context with few distinct values,
 such as a rating on an integer scale, can otherwise be fitted with a length
-scale near zero, where the covariance matrix stops being positive definite.
+scale near zero, which relates no two distinct values of it.
 
 The acquisition search covers the control parameters. Context and time are
 held at their current values, and expected improvement is measured against the
@@ -230,7 +233,7 @@ results most:
 | `model.alpha_parameterization` | `"decay"` | `"decay"` fits `1 − α` in log space, reproducing the reference. `"direct"` fits `α` under an interval constraint and behaves better when drift is fast. |
 | `model.spatial_kernel` | `"rbf"` | Squared exponential with ARD, as the reference DBO kernel uses. `"matern52"` also available. |
 | `refit_every` | `1` | Refit hyperparameters every N iterations; in between, the last fit is carried over. |
-| `warm_start` | `False` | Start each refit from the previous fit instead of from fixed starting values. Steadier and faster, but the reference restarts every fit. |
+| `warm_start` | `False` | Start each refit from the previous fit instead of from fixed starting values. Faster, but a fit that reached a bound (`α` at 0 or 1, no signal variance, a length scale near zero) stays there. The reference restarts every fit. |
 | `model.reference_init` | `False` | Start fitting from the reference's data-dependent values (lengthscale half the domain width, signal and noise SD `std(Y)/√2`). |
 | `model.noise_floor_fraction` | `None` | Noise SD floor as a fraction of `std(Y)` (the reference uses `0.01`), instead of the absolute `noise_lower_bound`. |
 | `model.lengthscale_starts` | `(1.0, 0.5, 0.25)` | Fit from the starting lengthscales scaled by each factor and keep the most likely fit. `(1.0,)` fits once, as the reference does. |
@@ -256,6 +259,12 @@ Each optimiser owns its random-number generator. A run is a function of its
 `seed` and its observations alone: it neither reseeds nor consumes torch's
 global generator, so a DBO arm and a BO arm in one process cannot perturb each
 other, whatever order they run in.
+
+One global setting still has an effect: torch's default dtype. PyTorch's Sobol
+sampler computes its first point in that dtype and not in the optimiser's own.
+One raw sample then differs by up to `3e-8` of the range, which can move a
+suggestion where the acquisition function is flat. Use the same default dtype in
+all programs whose runs must agree exactly.
 
 A run does not depend on the warning filters either. BoTorch redraws its raw
 samples when the acquisition function is flat over them, and it detects that

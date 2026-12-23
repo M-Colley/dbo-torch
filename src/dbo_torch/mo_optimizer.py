@@ -221,6 +221,9 @@ class DynamicMOBO(DynamicOptimizerBase):
 
         return self._model_list
 
+    #: The name the shared base class uses.
+    _ensure_model = _ensure_models
+
     # -- ask ------------------------------------------------------------
 
     def suggest(self, context: Sequence[float] | None = None) -> list[float]:
@@ -305,7 +308,9 @@ class DynamicMOBO(DynamicOptimizerBase):
             ),
             prune_baseline=True,
         )
-        x, _ = self._maximize(acqf, t_acq, context)
+        # Memory grows with raw samples times mc_samples times the cells of the
+        # front, and larger batches are no faster here.
+        x, _ = self._maximize(acqf, t_acq, context, raw_batch_limit=self.config.num_restarts)
         return x
 
     def suggest_validation(self, context: Sequence[float] | None = None) -> list[float]:
@@ -424,6 +429,15 @@ class DynamicMOBO(DynamicOptimizerBase):
         are attached only if ``x`` is that suggestion (to within a float32
         round trip).
 
+        ``time`` is the time stamp of the trial, for trials that are not
+        evenly spaced. The unit is free, but ``alpha`` is the decay per unit
+        and its fit starts at ``initial_alpha``. Choose a unit in which that
+        value to the power of a typical gap is not close to zero: with 0.99,
+        hours or days for trials spread over weeks, not seconds. Without
+        ``time`` the trial is placed one unit after the latest time stamp, so
+        a run that never passes it counts 1, 2, 3 and so on.
+        The recorded prediction refers to the time stamp of the trial.
+
         ``context`` is the value of each context variable during the trial. It
         is required for an optimiser built with ``context_bounds`` and must be
         omitted otherwise. The prediction is attached only if the context also
@@ -460,8 +474,11 @@ class DynamicMOBO(DynamicOptimizerBase):
         *now*.
 
         Returns dicts with keys ``iteration``, ``x`` and ``y``, where ``y``
-        holds measured values or posterior means respectively. Falls back to
-        the raw front when no model has been fitted yet.
+        holds measured values or posterior means respectively. Different
+        designs with equal values are all listed, since none dominates the
+        others. A design that was tested again with equal values is listed
+        once, with its first iteration. Falls back to the raw front when no
+        model has been fitted yet.
 
         An optimiser with context variables needs ``context`` for the
         current-time front: the visited inputs are re-scored for that context.
@@ -475,21 +492,21 @@ class DynamicMOBO(DynamicOptimizerBase):
         _, Y = self._train_data()
         scores = Y
         if at_current_time:
-            with self._isolated_rng():
+            with self._isolated_rng(advance=False):
                 model = self._ensure_models()
             if model is not None:
                 probe = self._visited_at(self._acquisition_time(), context=context)
                 scores = self._posterior_means(model, probe)
 
-        mask = is_non_dominated(-scores)
-        return [
-            {
-                "iteration": self.observations[i].iteration,
-                "x": self.observations[i].x,
-                "y": scores[i].tolist(),
-            }
-            for i in torch.nonzero(mask).reshape(-1).tolist()
-        ]
+        # BoTorch's own deduplication would keep one row per distinct outcome
+        # and drop the other designs that reach it.
+        mask = is_non_dominated(-scores, deduplicate=False)
+        front = {}
+        for i in torch.nonzero(mask).reshape(-1).tolist():
+            obs, y = self.observations[i], scores[i].tolist()
+            entry = {"iteration": obs.iteration, "x": obs.x, "y": y}
+            front.setdefault((tuple(obs.x), tuple(y)), entry)
+        return list(front.values())
 
     def hypervolume_trace(self) -> list[float]:
         """Hypervolume of the OBSERVED front after each iteration.

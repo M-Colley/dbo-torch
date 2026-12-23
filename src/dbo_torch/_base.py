@@ -66,6 +66,8 @@ class DynamicOptimizerBase:
             for p in config.seed_points:
                 if len(p) != self.dim:
                     raise ValueError(f"Each seed point needs {self.dim} values, got {len(p)}: {p}")
+                if not all(map(math.isfinite, p)):
+                    raise ValueError(f"Seed point values must be finite, got {p}")
 
         # A private generator: the optimiser never reseeds or consumes torch's
         # global one. See _isolated_rng.
@@ -80,12 +82,14 @@ class DynamicOptimizerBase:
         self._model_stale = True
 
     def _bounds_tensor(self, bounds: Sequence[tuple[float, float]], what: str) -> Tensor:
-        """Lower and upper limits as a ``(2, k)`` tensor, checked for ``hi > lo``."""
+        """Lower and upper limits as a ``(2, k)`` tensor, finite and with ``hi > lo``."""
         bounds_t = torch.tensor(
             [[lo for lo, _ in bounds], [hi for _, hi in bounds]], **self._tkwargs
         )
         if not torch.all(bounds_t[1] > bounds_t[0]):
             raise ValueError(f"Each {what} must have hi > lo; got {list(bounds)}")
+        if not torch.all(torch.isfinite(bounds_t)):
+            raise ValueError(f"Each {what} must be finite; got {list(bounds)}")
         return bounds_t
 
     # -- state ----------------------------------------------------------
@@ -126,20 +130,22 @@ class DynamicOptimizerBase:
         return it % every == 0
 
     def _current_time(self) -> float:
-        return float(self.observations[-1].time) if self.observations else 0.0
+        """The latest time stamp. An observation entered late does not move it back."""
+        return max((float(o.time) for o in self.observations), default=0.0)
 
     def _acquisition_time(self) -> float:
         """Time at which candidates are scored; see ``acquisition_time_offset``."""
         return self._current_time() + self.config.acquisition_time_offset
 
     def _evaluation_time(self) -> float:
-        """Time at which the next suggestion will actually be measured.
+        """Time at which the next suggestion is expected to be measured.
 
         Predictions recorded for a suggestion are made here, whatever
         ``acquisition_time_offset`` says about where candidates are scored:
         a prediction is only comparable with the measurement if both refer to
         the same moment. On the default iteration clock this is
-        ``next_iteration``.
+        ``next_iteration``. If the observation then carries another time
+        stamp, :meth:`_record` makes the prediction again for that time.
         """
         return self._current_time() + 1.0
 
@@ -189,7 +195,7 @@ class DynamicOptimizerBase:
     # -- randomness -----------------------------------------------------
 
     @contextmanager
-    def _isolated_rng(self) -> Iterator[None]:
+    def _isolated_rng(self, advance: bool = True) -> Iterator[None]:
         """Run a block on torch's global RNG, seeded from this optimiser alone.
 
         BoTorch draws raw samples and restart points from the global generator.
@@ -197,8 +203,15 @@ class DynamicOptimizerBase:
         seed and history only, and leaves the global state exactly as it was —
         so two optimisers in one process (a DBO arm and a BO arm, say) cannot
         perturb each other, whatever order they run in.
+
+        ``advance=False`` is for reports. It leaves this optimiser's own
+        generator where it was, so a report does not change the suggestions
+        that follow it.
         """
+        state = self._generator.get_state()
         seed = int(torch.randint(0, 2**62, (1,), generator=self._generator))
+        if not advance:
+            self._generator.set_state(state)
         device = torch.device(self.config.device)
         cuda_index = None
         if device.type == "cuda":
@@ -246,6 +259,8 @@ class DynamicOptimizerBase:
         x = list(map(float, x))
         if len(x) != self.dim:
             raise ValueError(f"Expected {self.dim} input values, got {len(x)}: {x}")
+        if not all(map(math.isfinite, x)):
+            raise ValueError(f"Input values must be finite, got {x}")
         return x
 
     def _check_context(self, context: Sequence[float] | None) -> list[float] | None:
@@ -276,17 +291,28 @@ class DynamicOptimizerBase:
         time: float | None,
         context: list[float] | None = None,
     ):
+        iteration = self.next_iteration
+        time = self._evaluation_time() if time is None else float(time)
+        if not math.isfinite(time):
+            raise ValueError(f"Time must be finite, got {time}")
+
         pending = self._claim_pending(x, context)
         if is_validation is None:
-            is_validation = bool(pending.get("is_validation", False))
+            is_validation = pending.get("is_validation", False)
+        if "predicted_y" in pending and time != self._evaluation_time():
+            # The model does not hold this observation yet, so this is still a
+            # prediction made without knowledge of the measurement.
+            with self._isolated_rng(advance=False):
+                pending["predicted_y"], pending["predicted_sd"] = self._predict_at(
+                    self._ensure_model(), pending["x"], time, pending.get("context")
+                )
 
-        iteration = self.next_iteration
         obs = self._observation_type(
             iteration=iteration,
             x=x,
             y=y,
-            time=float(iteration) if time is None else float(time),
-            is_validation=is_validation,
+            time=time,
+            is_validation=bool(is_validation),
             predicted_y=pending.get("predicted_y"),
             predicted_sd=pending.get("predicted_sd"),
             context=context,
@@ -301,6 +327,9 @@ class DynamicOptimizerBase:
         """A GP for ``(X, Y)``: refitted, or carrying ``previous``'s hyperparameters.
 
         Rebuilding for new data constructs kernels at their starting values.
+        A refit is due when the number of observations is a multiple of
+        ``refit_every``, or has passed one since the previous model, because
+        several observations can arrive between two suggestions.
         On iterations that skip the refit (``refit_every > 1``) the last fitted
         hyperparameters are carried over instead of silently discarded; with
         ``warm_start`` they are also the starting point of each refit.
@@ -308,7 +337,12 @@ class DynamicOptimizerBase:
         their meaning; Standardize statistics are recomputed for the new data,
         so carried signal and noise scales are approximate in the new units.
         """
-        refit = previous is None or self.num_observations % max(1, self.config.refit_every) == 0
+        n, every = self.num_observations, max(1, self.config.refit_every)
+        refit = (
+            previous is None
+            or n % every == 0
+            or n // every > previous.train_targets.size(-1) // every
+        )
         model = build_model(
             X,
             Y,
@@ -325,7 +359,11 @@ class DynamicOptimizerBase:
     # -- acquisition ----------------------------------------------------
 
     def _maximize(
-        self, acq_function, t: float, context: Sequence[float] | None = None
+        self,
+        acq_function,
+        t: float,
+        context: Sequence[float] | None = None,
+        raw_batch_limit: int | None = None,
     ) -> tuple[list[float], float]:
         """Maximise an acquisition function over the domain at fixed time ``t``.
 
@@ -333,6 +371,10 @@ class DynamicOptimizerBase:
         coordinate is pinned, since we are choosing what to try, not when.
         Context variables are pinned to ``context`` as well, because they are
         measured before the trial.
+
+        The raw samples are scored in one batch, which is faster than several
+        small ones and gives the same scores. ``raw_batch_limit`` caps the
+        batch for an acquisition function that needs much memory per sample.
 
         BoTorch redraws its raw samples when the acquisition function is flat
         over them, but it detects that only by recording its own
@@ -358,7 +400,13 @@ class DynamicOptimizerBase:
                 fixed_features={self.dim + i: v for i, v in enumerate(fixed)},
                 # All restarts in one batch. For q = 1 and study-sized data this
                 # is about twice as fast as smaller batches, with the same optimum.
-                options={"batch_limit": self.config.num_restarts, "maxiter": 200},
+                # Without a limit of their own BoTorch would score the raw samples
+                # in batches of the same size.
+                options={
+                    "batch_limit": self.config.num_restarts,
+                    "init_batch_limit": raw_batch_limit or self.config.raw_samples,
+                    "maxiter": 200,
+                },
             )
         return candidate.squeeze(0)[: self.dim].tolist(), float(value)
 
