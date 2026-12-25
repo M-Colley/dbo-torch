@@ -28,7 +28,7 @@ configuration flag rather than a separate implementation.
 pip install -e ".[dev]"
 ```
 
-Requires Python ≥ 3.10, PyTorch ≥ 2.0, BoTorch ≥ 0.11.
+Requires Python ≥ 3.10, PyTorch ≥ 2.0, BoTorch ≥ 0.12.
 
 ## Use
 
@@ -242,10 +242,11 @@ results most:
 | `model.reference_init` | `False` | Start fitting from the reference's data-dependent values (lengthscale half the domain width, signal and noise SD `std(Y)/√2`). |
 | `model.noise_floor_fraction` | `None` | Noise SD floor as a fraction of `std(Y)` (the reference uses `0.01`), instead of the absolute `noise_lower_bound`. |
 | `model.lengthscale_starts` | `(1.0, 0.5, 0.25)` | Fit from the starting lengthscales scaled by each factor and keep the most likely fit. `(1.0,)` fits once, as the reference does. |
+| `model.priors` | `False` | Fit with the priors of BoTorch's default model: dimension-scaled lengthscale priors, a noise prior and a fixed signal variance. Meant for sessions of a dozen noisy ratings, where plain maximum likelihood can send lengthscales to infinity and the noise to its floor. |
 
-Hyperparameters are fitted by plain maximum likelihood with no priors, as in
-the reference. Inputs are scaled so the optimisation domain is the unit cube
-(the time column is never scaled), and costs are standardised.
+By default, hyperparameters are fitted by plain maximum likelihood with no
+priors, as in the reference. Inputs are scaled so the optimisation domain is
+the unit cube (the time column is never scaled), and costs are standardised.
 
 With few observations that likelihood has several optima — typically one that
 attributes the variation to the signal and one that attributes it to noise —
@@ -390,6 +391,36 @@ stationary BO. A fitted `α` below 1 is therefore no evidence that DBO helps. If
 a measured quantity tracks the cause of the drift, pass it as a
 [context variable](#context-variables). In the same test bed the context did not
 lower the cost either.
+
+### When the change is announced
+
+If a person tells you that their goal has changed, the time of the change is
+known. `examples/goal_change.py` compares what to do with the earlier ratings.
+A simulated person rates settings on a 1 to 7 scale, in a session of 12 trials
+under one goal and in a second session under another. A strategy has recovered
+at the first trial from which every later recommendation stays within one rating
+point of the person's best. A run without recovery counts as 13 trials. The table
+shows 100 simulated people, two parameters and a rating noise SD of 0.9:
+
+| Second session | Recovered within 12 trials | Mean trials |
+|---|---|---|
+| Restart from the mean best setting of 30 earlier people | 84 % | 6.6 |
+| Keep all ratings, goal as a [context variable](#context-variables) | 79 % | 7.4 |
+| Restart without the old ratings | 72 % | 7.9 |
+| Keep all ratings, fitted `α` | 70 % | 8.8 |
+| That mean setting for everyone, no optimisation | 39 % | 8.3 |
+| Keep all ratings, `α = 1` | 27 % | 11.4 |
+
+The fitted drift did not beat a restart: it needed 12 % more trials (95 %
+bootstrap interval −2 to +28 %). For an announced change, restart or pass the goal
+as a context variable. The fitted drift remains the option for changes whose time
+is unknown. Knowledge about earlier people helped most (17 % fewer trials than a
+restart, interval 2 to 30 %). With three parameters no strategy recovered for more
+than 57 % of the people at this noise level.
+
+All rows use `model.priors=True`. With plain maximum likelihood, a restart needed
+12 % more trials for two parameters (interval 3 to 23 %), 10 % more for three
+(5 to 16 %), and as many for one (−16 to +14 %).
 
 ---
 

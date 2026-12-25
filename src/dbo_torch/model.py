@@ -27,6 +27,10 @@ import torch
 from botorch.fit import fit_gpytorch_mll
 from botorch.models import SingleTaskGP
 from botorch.models.transforms import Normalize, Standardize
+from botorch.models.utils.gpytorch_modules import (
+    get_covar_module_with_dim_scaled_prior,
+    get_gaussian_likelihood_with_lognormal_prior,
+)
 from gpytorch.constraints import GreaterThan
 from gpytorch.kernels import MaternKernel, RBFKernel, ScaleKernel
 from gpytorch.likelihoods import GaussianLikelihood
@@ -57,9 +61,10 @@ class DBOModelConfig:
     in the reference implementation; inputs are normalised and outcomes
     standardised. These are not current BoTorch defaults, which add
     dimension-scaled lengthscale priors — for a baseline, matching the
-    reference matters more. For numerical comparison against the reference
-    MATLAB implementation use :meth:`DBOModelConfig.matlab_compatible`, which
-    also disables the transforms and starts fitting where the reference does.
+    reference matters more. ``priors=True`` adds them, for sessions of few
+    trials. For numerical comparison against the reference MATLAB
+    implementation use :meth:`DBOModelConfig.matlab_compatible`, which also
+    disables the transforms and starts fitting where the reference does.
     """
 
     #: Spatial covariance: ``"rbf"`` (squared exponential) or ``"matern52"``.
@@ -113,6 +118,15 @@ class DBOModelConfig:
     #: three starts reached it in all of them. Each factor costs one fit.
     #: ``(1.0,)`` fits once, as the reference does.
     lengthscale_starts: tuple[float, ...] = (1.0, 0.5, 0.25)
+
+    #: Fit with the priors of BoTorch's default model instead of plain maximum
+    #: likelihood: a dimension-scaled prior on the lengthscales of the control
+    #: parameters and of the context variables, a prior on the noise, and the
+    #: signal variance fixed at one. ``alpha`` has no prior. A dozen
+    #: observations barely constrain the hyperparameters by themselves. The
+    #: priors describe inputs on the unit cube and standardised costs, so both
+    #: transforms must be on, and they replace ``reference_init``.
+    priors: bool = False
 
     @classmethod
     def matlab_compatible(cls, **overrides) -> DBOModelConfig:
@@ -194,6 +208,16 @@ def _greater_than(lower_bound: float | Tensor, like: Tensor) -> GreaterThan:
     return constraint
 
 
+def _prior_lengthscale(n_dims: int, like: Tensor) -> dict:
+    """Kernel arguments that give ``n_dims`` lengthscales BoTorch's default prior."""
+    default = get_covar_module_with_dim_scaled_prior(ard_num_dims=n_dims)
+    floor = default.raw_lengthscale_constraint.lower_bound
+    return {
+        "lengthscale_prior": default.lengthscale_prior,
+        "lengthscale_constraint": _greater_than(floor, like),
+    }
+
+
 def _domain_width(train_X: Tensor, bounds: Tensor | None, n_columns: int) -> Tensor:
     """Width of the first ``n_columns`` input columns: of the domain when
     ``bounds`` is given, of the data otherwise."""
@@ -237,6 +261,10 @@ def build_model(
     """
     config = config or DBOModelConfig()
 
+    if config.priors and not (config.normalize_inputs and config.standardize_outcome):
+        raise ValueError("priors=True needs normalize_inputs=True and standardize_outcome=True")
+    if config.priors and config.reference_init:
+        raise ValueError("priors=True and reference_init=True set different starting values")
     if context_dim < 0:
         raise ValueError(f"context_dim must not be negative, got {context_dim}")
     if train_X.dim() != 2:
@@ -263,7 +291,11 @@ def build_model(
         if bounds.shape != (2, time_dim):
             raise ValueError(f"bounds must have shape (2, {time_dim}), got {tuple(bounds.shape)}")
 
-    base = _ard_kernel(config.spatial_kernel, spatial_dims)
+    base = _ard_kernel(
+        config.spatial_kernel,
+        spatial_dims,
+        **(_prior_lengthscale(d, train_X) if config.priors else {}),
+    )
     scale = ScaleKernel(base)
     covar_module = scale
     context = None
@@ -274,12 +306,11 @@ def build_model(
         if not config.normalize_inputs:
             width = _domain_width(train_X, bounds, time_dim)[d:]
             floor = floor * torch.where(width > 0, width, torch.ones_like(width))
+        context_kwargs = {"lengthscale_constraint": _greater_than(floor, train_X)}
+        if config.priors:
+            context_kwargs = _prior_lengthscale(context_dim, train_X)
         # No second ScaleKernel: the product has one signal variance.
-        context = _ard_kernel(
-            config.spatial_kernel,
-            context_dims,
-            lengthscale_constraint=_greater_than(floor, train_X),
-        )
+        context = _ard_kernel(config.spatial_kernel, context_dims, **context_kwargs)
         covar_module = covar_module * context
     if not config.stationary:
         covar_module = covar_module * TemporalDecayKernel(
@@ -305,7 +336,12 @@ def build_model(
         floor_sd = config.noise_lower_bound
 
     # Noise is a variance, the floor is a standard deviation.
-    likelihood = GaussianLikelihood(noise_constraint=_greater_than(floor_sd**2, train_X))
+    noise_prior = None
+    if config.priors:
+        noise_prior = get_gaussian_likelihood_with_lognormal_prior().noise_covar.noise_prior
+    likelihood = GaussianLikelihood(
+        noise_prior=noise_prior, noise_constraint=_greater_than(floor_sd**2, train_X)
+    )
 
     input_transform = None
     if config.normalize_inputs:
@@ -340,6 +376,14 @@ def build_model(
             sigma_f = 1.0
         scale.outputscale = train_X.new_tensor(sigma_f**2)
         likelihood.noise = train_X.new_tensor(max(sigma_f**2, 4.0 * floor_sd**2))
+
+    if config.priors:
+        for kernel in (base, context):
+            if kernel is not None:
+                kernel.lengthscale = kernel.lengthscale_prior.mode
+        likelihood.noise = max(float(noise_prior.mode), 4.0 * floor_sd**2)
+        scale.outputscale = 1.0
+        scale.raw_outputscale.requires_grad_(False)
 
     model = model.to(train_X)
     temporal = _temporal_kernel(model)

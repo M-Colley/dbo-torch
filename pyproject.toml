@@ -26,7 +26,7 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.0",
-    "botorch>=0.11",
+    "botorch>=0.12",
     "gpytorch>=1.11",
     "numpy>=1.24",
 ]
