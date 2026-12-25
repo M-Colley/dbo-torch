@@ -862,3 +862,56 @@ def test_load_refuses_a_multi_objective_run(tmp_path):
     path = mo.save(tmp_path / "mo.json")
     with pytest.raises(ValueError, match="DynamicMOBO run"):
         DynamicBO.load(path)
+
+
+# -- advance_time -------------------------------------------------------
+
+
+def _observed(config=None, n: int = 4) -> DynamicBO:
+    opt = DynamicBO(bounds=[(0.0, 5.0)], config=config or fast_config(seed=1))
+    for i in range(n):
+        opt.observe([float(i)], (i - 2.0) ** 2)
+    return opt
+
+
+def test_advance_time_moves_the_next_observation():
+    opt = _observed()
+    opt.advance_time(3.0)
+    opt.advance_time(0.5)
+    assert opt._current_time() == 7.5
+    opt.observe([1.0], 1.0)
+    opt.observe([2.0], 0.0)
+    assert [o.time for o in opt.observations] == [1.0, 2.0, 3.0, 4.0, 8.5, 9.5]
+
+
+def test_advance_time_raises_uncertainty_before_any_new_measurement():
+    opt = _observed()
+    opt._ensure_model()
+    _, before = opt._predict_at(opt._model, [2.0])
+    opt.advance_time(1000.0)
+    _, after = opt._predict_at(opt._model, [2.0])
+    assert opt.alpha < 1.0
+    assert after > before
+
+
+def test_advance_time_drops_the_pending_suggestion():
+    opt = _observed()
+    x = opt.suggest()
+    opt.advance_time(1.0)
+    assert opt.observe(x, 1.0).predicted_y is None
+
+
+def test_advance_time_survives_save_and_load(tmp_path):
+    opt = _observed()
+    path = opt.save(tmp_path / "run.json")
+    assert "clock" not in json.loads(path.read_text(encoding="utf-8"))
+    opt.advance_time(3.0)
+    resumed = DynamicBO.load(opt.save(path))
+    assert resumed._current_time() == 7.0
+    assert resumed.suggest() == opt.suggest()
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_advance_time_rejects_invalid_amounts(bad):
+    with pytest.raises(ValueError):
+        _observed().advance_time(bad)
