@@ -7,6 +7,8 @@ it, everything else could pass while the model learned nothing.
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -410,3 +412,80 @@ def test_alpha_appears_once_in_the_state_dict():
     X, Y = drifting_data(n=10)
     keys = [k for k in build_model(X, Y).state_dict() if k.endswith("raw_alpha")]
     assert keys == ["covar_module.kernels.1.raw_alpha"]
+
+
+# -- priors ---------------------------------------------------------------
+
+
+def few_ratings(n=9, d=3, seed=0):
+    """A short session of noisy ratings on the unit cube, without drift."""
+    gen = torch.Generator().manual_seed(seed)
+    u = torch.rand(n, d, generator=gen)
+    y = 10.0 * ((u - 0.4) ** 2).sum(-1, keepdim=True) + 0.5 * torch.randn(n, 1, generator=gen)
+    return torch.cat([u, torch.arange(1.0, n + 1).unsqueeze(-1)], dim=-1), y
+
+
+def test_priors_reproduce_botorchs_default_model():
+    """Without the temporal kernel, the fit is that of a plain SingleTaskGP."""
+    from botorch.fit import fit_gpytorch_mll
+    from botorch.models import SingleTaskGP
+    from botorch.models.transforms import Normalize, Standardize
+    from gpytorch.mlls import ExactMarginalLogLikelihood
+
+    X, Y = few_ratings()
+    bounds = torch.tensor([[0.0] * 3, [1.0] * 3])
+    ours = fit_model(
+        build_model(X, Y, DBOModelConfig(priors=True, stationary=True), bounds=bounds),
+        lengthscale_starts=DBOModelConfig().lengthscale_starts,
+    )
+    default = SingleTaskGP(
+        X[:, :-1], Y, input_transform=Normalize(3, bounds=bounds), outcome_transform=Standardize(1)
+    )
+    fit_gpytorch_mll(ExactMarginalLogLikelihood(default.likelihood, default))
+
+    grid = torch.rand(64, 3, generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        mine = ours.posterior(torch.cat([grid, torch.full((64, 1), 9.0)], dim=-1))
+        theirs = default.posterior(grid)
+    assert torch.allclose(mine.mean, theirs.mean, atol=1e-2)
+    assert torch.allclose(mine.variance, theirs.variance, atol=1e-2)
+
+
+def test_priors_keep_the_fit_of_a_short_session_bounded():
+    """Plain maximum likelihood sends a lengthscale to infinity on these nine
+    ratings and the noise to its floor; the priors prevent both."""
+    X, Y = few_ratings()
+    lengthscale, noise = {}, {}
+    for priors in (False, True):
+        config = DBOModelConfig(priors=priors, stationary=True)
+        model = fit_model(build_model(X, Y, config), lengthscale_starts=config.lengthscale_starts)
+        lengthscale[priors] = model.covar_module.base_kernel.lengthscale.max().item()
+        noise[priors] = model.likelihood.noise.item()
+    assert lengthscale[False] > 100 > lengthscale[True]
+    assert noise[False] < 1e-4 < noise[True]
+
+
+def test_priors_cover_control_and_context_and_fix_the_signal_variance():
+    """Each kernel gets the prior for its own number of dimensions; the drift
+    rate stays free."""
+    X, Y = few_ratings(n=12)
+    model = build_model(X, Y, DBOModelConfig(priors=True), context_dim=1)
+    kernels = [k for k in model.covar_module.modules() if hasattr(k, "lengthscale_prior")]
+    medians = sorted(k.lengthscale_prior.loc.exp().item() for k in kernels)
+    assert medians == pytest.approx([math.exp(math.sqrt(2)), math.exp(math.sqrt(2)) * math.sqrt(2)])
+
+    free = {name for name, p in model.named_parameters() if p.requires_grad}
+    fit_model(model)
+    assert not any("outputscale" in name for name in free)
+    assert any("alpha" in name for name in free)
+    assert 0.0 < get_alpha(model) <= 1.0
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    [{"normalize_inputs": False}, {"standardize_outcome": False}, {"reference_init": True}],
+)
+def test_priors_reject_settings_they_do_not_describe(conflict):
+    X, Y = few_ratings()
+    with pytest.raises(ValueError, match="priors=True"):
+        build_model(X, Y, DBOModelConfig(priors=True, **conflict))
