@@ -57,6 +57,11 @@ are not evenly spaced, pass a time stamp in a unit of your choice with
 `opt.observe(x, cost, time=...)`. `α` is then the decay per unit. An
 observation without a time stamp is placed one unit after the latest one.
 
+If you know that something changed between two iterations, for example a
+participant announces a new goal, call `opt.advance_time(10)`. The next
+suggestion then discounts all earlier observations by an extra `α ** 10`, before
+any new measurement shows the change.
+
 ### The stationary baseline
 
 To compare against ordinary BO on identical data, pin `α = 1`:

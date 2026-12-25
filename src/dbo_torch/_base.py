@@ -80,6 +80,8 @@ class DynamicOptimizerBase:
         self.observations: list = []
         self._pending: dict | None = None
         self._model_stale = True
+        # Earliest value of the current time, set by advance_time.
+        self._clock = 0.0
 
     def _bounds_tensor(self, bounds: Sequence[tuple[float, float]], what: str) -> Tensor:
         """Lower and upper limits as a ``(2, k)`` tensor, finite and with ``hi > lo``."""
@@ -130,8 +132,30 @@ class DynamicOptimizerBase:
         return it % every == 0
 
     def _current_time(self) -> float:
-        """The latest time stamp. An observation entered late does not move it back."""
-        return max((float(o.time) for o in self.observations), default=0.0)
+        """The latest time stamp, or a later time set by :meth:`advance_time`.
+
+        An observation entered late does not move it back.
+        """
+        return max([self._clock, *(float(o.time) for o in self.observations)])
+
+    def advance_time(self, amount: float) -> None:
+        """Let ``amount`` units of time pass without an observation.
+
+        For a change that is known before it is measured: a break between
+        sessions, or a participant who announces a new goal. From the next
+        suggestion on, earlier observations are discounted by an extra
+        ``alpha ** amount``. They are kept, and alpha is still fitted, so this
+        is weaker than starting a new optimiser. It has no effect on a
+        stationary model.
+
+        A pending suggestion is dropped, because it was made for the earlier
+        time.
+        """
+        amount = float(amount)
+        if not math.isfinite(amount) or amount < 0:
+            raise ValueError(f"amount must be finite and not negative, got {amount}")
+        self._clock = self._current_time() + amount
+        self._pending = None
 
     def _acquisition_time(self) -> float:
         """Time at which candidates are scored; see ``acquisition_time_offset``."""
@@ -455,6 +479,7 @@ class DynamicOptimizerBase:
         context_keys = {}
         if self.context_dim:
             context_keys["context_bounds"] = self.context_bounds.T.tolist()
+        clock_key = {"clock": self._clock} if self._clock else {}  # only after advance_time
         payload = {
             "format": _SAVE_FORMAT,
             "kind": type(self).__name__,
@@ -465,6 +490,7 @@ class DynamicOptimizerBase:
             "config": _config_to_dict(self.config),
             "observations": self.history(),
             "pending": self._pending,
+            **clock_key,
             "rng_state": base64.b64encode(rng_state).decode("ascii"),
         }
         tmp = path.with_name(path.name + ".tmp")
@@ -497,6 +523,7 @@ class DynamicOptimizerBase:
         opt = cls._from_payload(payload, config)
         opt.observations = [opt._observation_type(**o) for o in payload["observations"]]
         opt._pending = payload.get("pending")
+        opt._clock = payload.get("clock", 0.0)
         state = payload.get("rng_state")
         if state is not None:
             raw = bytearray(base64.b64decode(state))
