@@ -15,7 +15,18 @@ goal A and then has a second session under goal B:
     restart      discards the ratings from goal A
     restart_ml   as restart, fitted by maximum likelihood without priors
     population   as restart, but first tries the mean best setting of earlier people
+    transfer     as restart, but first tries the setting that earlier people with a
+                 similar best setting for goal A preferred for goal B
+    model        knows the shape of the ratings, their noise and how earlier people
+                 differ, and samples settings from the posterior of the best one
     fixed        always recommends that mean setting and learns nothing
+
+`model` indicates how much a policy trained on earlier people could gain. No real
+session offers its knowledge. `--width` changes how fast the ratings of the simulated
+people fall, while `model` keeps assuming the default, so that its shape is wrong.
+
+`--link` is the correlation between a person's best settings for the two goals. At 0,
+the first session says nothing about the second one.
 
 A setting is suitable if its noise-free rating is within one point of the
 person's best. A strategy has recovered at the first trial from which every
@@ -36,6 +47,7 @@ from itertools import product
 
 import numpy as np
 import torch
+from scipy.stats import norm
 
 from dbo_torch import DBOConfig, DBOModelConfig, DynamicBO
 
@@ -44,17 +56,57 @@ WIDTH = 0.35  # distance over which a rating falls
 GOAL_MEANS = {"A": 0.35, "B": 0.65}  # mean best setting, equal in each parameter
 TOLERANCE = 1.0  # rating points
 STRATEGIES = (
-    "stationary", "dynamic", "context", "restart", "restart_ml", "population", "fixed",
+    "stationary", "dynamic", "context", "restart", "restart_ml", "population", "transfer",
+    "model", "fixed",
 )  # fmt: skip
 
 
-def true_rating(x, best) -> float:
-    squared = float(np.sum((np.asarray(x) - best) ** 2))
-    return WORST + (BEST - WORST) * math.exp(-squared / (2 * WIDTH**2))
+def true_rating(x, best, width: float = WIDTH):
+    squared = np.sum((np.asarray(x) - best) ** 2, axis=-1)
+    return WORST + (BEST - WORST) * np.exp(-squared / (2 * width**2))
 
 
-def make_optimizer(strategy: str, seed: int, population) -> DynamicBO:
-    dim = len(population)
+def best_settings(a, b, spread: float, link: float) -> dict:
+    """Best settings for both goals from independent standard normal draws."""
+    b = link * a + math.sqrt(1 - link**2) * b
+    return {
+        goal: np.clip(GOAL_MEANS[goal] + spread * z, 0.0, 1.0) for goal, z in (("A", a), ("B", b))
+    }
+
+
+class PopulationModel:
+    """Posterior of a person's best setting, as weighted draws from earlier people."""
+
+    def __init__(self, earlier, noise: float, seed: int, draws: int = 1000):
+        self.rng = np.random.default_rng(seed)
+        self.noise = max(noise, 1e-3)
+        size = (draws, earlier.shape[1])
+        self.best = np.clip(self.rng.normal(earlier.mean(0), earlier.std(0, ddof=1), size), 0, 1)
+        self.log_weight = np.zeros(draws)
+        self.ratings = true_rating(self.best[:, None], self.best[None])  # setting x person
+
+    @property
+    def weight(self):
+        weight = np.exp(self.log_weight - self.log_weight.max())
+        return weight / weight.sum()
+
+    def suggest(self) -> list[float]:
+        return self.best[self.rng.choice(len(self.best), p=self.weight)].tolist()
+
+    def observe(self, x, cost: float) -> None:
+        mean, rating = true_rating(x, self.best), -cost
+        if rating >= BEST:  # the scale ends here, so the rating is censored
+            self.log_weight += norm.logsf(BEST, mean, self.noise)
+        elif rating <= WORST:
+            self.log_weight += norm.logcdf(WORST, mean, self.noise)
+        else:
+            self.log_weight += norm.logpdf(rating, mean, self.noise)
+
+    def suggest_validation(self) -> list[float]:
+        return self.best[np.argmax(self.ratings @ self.weight)].tolist()
+
+
+def make_optimizer(strategy: str, seed: int, dim: int, start=None) -> DynamicBO:
     config = DBOConfig(
         model=DBOModelConfig(
             stationary=strategy != "dynamic",
@@ -68,60 +120,70 @@ def make_optimizer(strategy: str, seed: int, population) -> DynamicBO:
         raw_samples=128,
         seed=seed,
     )
-    if strategy == "population":
+    if start is not None:
         draws = torch.rand(2, dim, generator=torch.Generator().manual_seed(seed)).tolist()
-        config.seed_points = [list(population), *draws]
+        config.seed_points = [list(start), *draws]
     context_bounds = [(0.0, 1.0)] if strategy == "context" else None
     return DynamicBO([(0.0, 1.0)] * dim, config=config, context_bounds=context_bounds)
 
 
 def simulate(job) -> list[dict]:
     """Both sessions of one person, under every strategy."""
-    person, dim, noise, spread, trials, strategies = job
+    person, dim, noise, spread, link, width, trials, strategies = job
     torch.set_num_threads(1)
     warnings.filterwarnings("ignore")
     rng = np.random.default_rng([person, dim, round(1000 * noise), round(1000 * spread)])
 
-    def draw_best(goal, n=None):
-        size = dim if n is None else (n, dim)
-        return np.clip(rng.normal(GOAL_MEANS[goal], spread, size), 0.0, 1.0)
-
-    best = {goal: draw_best(goal) for goal in "AB"}
-    population = draw_best("B", 30).mean(axis=0)
+    best = best_settings(rng.normal(size=dim), rng.normal(size=dim), spread, link)
+    earlier_b = rng.normal(size=(30, dim))
     errors = rng.normal(0.0, noise, (2, trials))  # the same for every strategy
+    earlier = best_settings(rng.normal(size=(30, dim)), earlier_b, spread, link)
+    population = earlier["B"].mean(axis=0)
 
     def cost(x, goal, trial) -> float:
-        rating = true_rating(x, best[goal]) + errors["AB".index(goal), trial]
+        rating = true_rating(x, best[goal], width) + errors["AB".index(goal), trial]
         return -float(np.clip(rating, WORST, BEST))
 
-    first = make_optimizer("stationary", person, population)
+    first = make_optimizer("stationary", person, dim)
     history = []
     for trial in range(trials):
         x = first.suggest()
         history.append((x, cost(x, "A", trial)))
         first.observe(*history[-1])
+    starts = {"population": population}
+    if "transfer" in strategies:
+        # One straight line for each parameter, from the best setting for A to the one for B.
+        liked = first.suggest_validation()
+        lines = [np.polyfit(earlier["A"][:, k], earlier["B"][:, k], 1) for k in range(dim)]
+        predicted = [np.polyval(line, x) for line, x in zip(lines, liked, strict=True)]
+        starts["transfer"] = np.clip(predicted, 0.0, 1.0).tolist()
 
     rows = []
     for strategy in strategies:
-        optimizer = make_optimizer(strategy, 10_000 + person, population)
+        if strategy == "fixed":
+            optimizer = None
+        elif strategy == "model":
+            optimizer = PopulationModel(earlier["B"], noise, 10_000 + person)
+        else:
+            optimizer = make_optimizer(strategy, 10_000 + person, dim, starts.get(strategy))
         old, new = ({"context": [0.0]}, {"context": [1.0]}) if strategy == "context" else ({}, {})
         if strategy in ("stationary", "dynamic", "context"):
             for x, y in history:
                 optimizer.observe(x, y, **old)
         recommended = []
         for trial in range(trials):
-            if strategy == "fixed":
-                recommended.append(true_rating(population, best["B"]))
+            if optimizer is None:
+                recommended.append(true_rating(population, best["B"], width))
                 continue
             x = optimizer.suggest(**new)
             optimizer.observe(x, cost(x, "B", trial), **new)
-            recommended.append(true_rating(optimizer.suggest_validation(**new), best["B"]))
+            recommended.append(true_rating(optimizer.suggest_validation(**new), best["B"], width))
         misses = [k for k, r in enumerate(recommended, start=1) if r < BEST - TOLERANCE]
         recovery = max(misses, default=0) + 1
         rows.append(
             {
                 "person": person, "parameters": dim, "noise": noise, "spread": spread,
-                "strategy": strategy,
+                "link": link, "width": width, "strategy": strategy,
                 "trials_to_recover": recovery, "recovered": int(recovery <= trials),
                 "final_rating": recommended[-1],
             }
@@ -132,16 +194,17 @@ def simulate(job) -> list[dict]:
 def summarise(rows: list[dict], reference: str) -> None:
     rng = np.random.default_rng(0)
     print(
-        "parameters noise spread strategy    recovered  mean trials  "
+        "parameters noise spread link width strategy    recovered  mean trials  "
         f"difference from {reference} [95% CI]  final rating"
     )
     cells: dict[tuple, dict[str, list]] = {}
     for r in rows:
-        cell = cells.setdefault((r["parameters"], r["noise"], r["spread"]), {})
+        setting = tuple(r[k] for k in ("parameters", "noise", "spread", "link", "width"))
+        cell = cells.setdefault(setting, {})
         cell.setdefault(r["strategy"], []).append(
             (r["trials_to_recover"], r["recovered"], r["final_rating"])
         )
-    for (dim, noise, spread), cell in sorted(cells.items()):
+    for (dim, noise, spread, link, width), cell in sorted(cells.items()):
         base = np.array(cell[reference])[:, 0]
         resample = rng.integers(len(base), size=(2000, len(base)))
         for strategy, values in cell.items():
@@ -151,8 +214,9 @@ def summarise(rows: list[dict], reference: str) -> None:
                 trials[resample].mean(1) / base[resample].mean(1) - 1, [2.5, 97.5]
             )
             print(
-                f"{dim:10d} {noise:5.2f} {spread:6.2f} {strategy:11s} {recovered.mean():9.0%}"
-                f" {trials.mean():12.1f}  {change:+17.0%} [{low:+.0%}, {high:+.0%}]"
+                f"{dim:10d} {noise:5.2f} {spread:6.2f} {link:4.1f} {width:5.2f} {strategy:11s}"
+                f" {recovered.mean():9.0%} {trials.mean():12.1f}"
+                f"  {change:+17.0%} [{low:+.0%}, {high:+.0%}]"
                 f" {rating.mean():13.2f}"
             )
 
@@ -166,6 +230,14 @@ def main() -> None:
     parser.add_argument(
         "--spread", type=float, nargs="+", default=[0.2], help="SD of best settings between people"
     )
+    parser.add_argument(
+        "--link", type=float, nargs="+", default=[0.0],
+        help="correlation of a person's best settings for the two goals",
+    )  # fmt: skip
+    parser.add_argument(
+        "--width", type=float, nargs="+", default=[WIDTH],
+        help="distance over which a rating falls",
+    )  # fmt: skip
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=STRATEGIES)
     parser.add_argument("--reference", choices=STRATEGIES, default="restart")
     parser.add_argument("--workers", type=int, default=None)
@@ -174,7 +246,12 @@ def main() -> None:
     if args.reference not in args.strategies:
         parser.error(f"--strategies must include the reference, {args.reference}")
 
-    settings = (args.parameters, args.noise, args.spread, [args.trials], [args.strategies])
+    if not all(-1 <= link <= 1 for link in args.link):
+        parser.error("--link must lie between -1 and 1")
+    settings = (
+        args.parameters, args.noise, args.spread, args.link, args.width, [args.trials],
+        [args.strategies],
+    )  # fmt: skip
     jobs = list(product(range(args.people), *settings))
     with ProcessPoolExecutor(args.workers) as pool:
         rows = [row for result in pool.map(simulate, jobs) for row in result]
