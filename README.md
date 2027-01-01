@@ -422,6 +422,23 @@ All rows use `model.priors=True`. With plain maximum likelihood, a restart neede
 12 % more trials for two parameters (interval 3 to 23 %), 10 % more for three
 (5 to 16 %), and as many for one (−16 to +14 %).
 
+The table assumes that the two goals are unrelated. `--link` sets the correlation
+between a person's best settings for both goals. The cells show the change in mean
+trials compared with a restart, with 95 % bootstrap intervals:
+
+| Second session | Correlation 0 | 0.5 | 0.9 |
+|---|---|---|---|
+| `context`: keep all ratings, goal as a context variable | −6 % (−18 to +8) | −16 % (−27 to −3) | −15 % (−24 to −4) |
+| `population`: restart from the mean of earlier people | −17 % (−30 to −1) | −23 % (−34 to −11) | −23 % (−34 to −11) |
+| `transfer`: restart from what earlier people with a similar first goal preferred | −13 % (−27 to +3) | −27 % (−38 to −15) | −37 % (−48 to −25) |
+| `model`: known rating function, noise and population | −70 % (−75 to −64) | −69 % (−74 to −62) | −75 % (−80 to −69) |
+
+Use `transfer` if earlier people have rated both goals and their best settings
+correlate. `model` shows how much a policy trained on a population could gain. No
+real session offers its knowledge. With a rating function that is narrower or wider
+than it assumes (`--width 0.25` or `0.5` instead of 0.35), it still needed 48 % and
+60 % fewer trials than a restart (intervals 39 to 57 % and 50 to 68 %).
+
 ---
 
 ## Citation
